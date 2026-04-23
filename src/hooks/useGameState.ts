@@ -1,21 +1,11 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { GridState } from '../components/Board';
-import { InstanceShape, getRandomShapes, SHAPES } from '../constants/shapes';
+import { InstanceShape, getRandomShapes, resetShapeMemory } from '../constants/shapes';
 import { THEME } from '../constants/theme';
 import { soundManager } from '../utils/SoundManager';
-import * as Haptics from 'expo-haptics';
-
-// Global haptic toggle (controlled from App settings)
-export let hapticEnabled = true;
-export function setHapticEnabled(val: boolean) { hapticEnabled = val; }
-
-function haptic(style: Haptics.ImpactFeedbackStyle) {
-  if (hapticEnabled) Haptics.impactAsync(style);
-}
-function hapticNotify(type: Haptics.NotificationFeedbackType) {
-  if (hapticEnabled) Haptics.notificationAsync(type);
-}
+import { randomPraise, randomPerfect, PraiseTier } from '../constants/praise';
+import { getLang } from '../i18n';
 
 export interface ClearedCell {
   row: number;
@@ -28,11 +18,41 @@ export interface ScorePopup {
   text: string;
   x: number;
   y: number;
+  tier: PraiseTier;
 }
 
-const HIGH_SCORE_KEY = '@block_puzzle_high_score';
+export interface UseGameStateOptions {
+  /** Fires when a theme rotation is earned — either by a perfect clear
+   *  (rare, celebratory) or by crossing a cumulative-line-clear milestone
+   *  (the reliable trigger that keeps the feature visible). */
+  onThemeMilestone?: () => void;
+}
 
-export const useGameState = () => {
+// Storage key is versioned — bumping it invalidates legacy high scores
+// when the scoring formula changes, so players don't stare at a
+// permanently-unreachable best from a prior balance.
+const HIGH_SCORE_KEY = '@block_puzzle_high_score_v2';
+
+// Per-line escalating bonus (1st, 2nd, 3rd, 4th+). Multiplied by combo.
+const LINE_BONUSES = [10, 25, 45, 70];
+
+// After this many consecutive non-clearing placements the hook asks the
+// shape generator for a pity boost on the next refill.
+const PITY_THRESHOLD = 5;
+
+// Grid fill threshold (filled cells out of 64) at which pity fires
+// immediately — the player is on the edge of losing, any hand-holding
+// we can offer is cheaper than the game ending on a bad draw.
+const CRITICAL_FILLED_CELLS = 48; // 75% of the 8×8 grid
+
+// Cumulative line clears per theme rotation. Pairs with the (rare) perfect
+// clear trigger so the theme-change feature is actually reachable in a
+// typical run rather than a once-in-50-games easter egg.
+const LINES_PER_THEME = 20;
+
+export const useGameState = (options: UseGameStateOptions = {}) => {
+  const onThemeMilestoneRef = useRef(options.onThemeMilestone);
+  onThemeMilestoneRef.current = options.onThemeMilestone;
   const [grid, setGrid] = useState<GridState[][]>(
     Array(8).fill(null).map(() => Array(8).fill(null))
   );
@@ -48,6 +68,16 @@ export const useGameState = () => {
   const [combo, setCombo] = useState(0);
   const comboRef = useRef(0);
 
+  // Pity tracking — number of placements since the last line clear.
+  // When this exceeds PITY_THRESHOLD the next shape refill gets a gentle
+  // nudge toward line-clearing pieces. Resets on any clear.
+  const movesSinceClearRef = useRef(0);
+
+  // Cumulative line clears this run. Crosses a multiple of LINES_PER_THEME
+  // → theme rotates. Reset only on restart (not on revive — momentum
+  // should survive a second chance).
+  const totalLinesClearedRef = useRef(0);
+
   // Animated score popups
   const [scorePopups, setScorePopups] = useState<ScorePopup[]>([]);
 
@@ -56,6 +86,11 @@ export const useGameState = () => {
 
   const bestScoreRef = useRef(bestScore);
   bestScoreRef.current = bestScore;
+
+  // Tracks whether the stored high score has been read yet.
+  // Without this, if the user scores points BEFORE AsyncStorage resolves,
+  // we would overwrite a legitimate saved high score with a lower value.
+  const highScoreLoadedRef = useRef(false);
 
   // Load high score on mount
   useEffect(() => {
@@ -67,11 +102,13 @@ export const useGameState = () => {
           bestScoreRef.current = parsed;
         }
       }
+      highScoreLoadedRef.current = true;
     });
   }, []);
 
-  // Update best score reactively (backup — main save is in placeBlock)
+  // Update best score reactively — guarded against write-before-load
   useEffect(() => {
+    if (!highScoreLoadedRef.current) return;
     if (score > bestScoreRef.current && score > 0) {
       setBestScore(score);
       bestScoreRef.current = score;
@@ -83,21 +120,21 @@ export const useGameState = () => {
   useEffect(() => {
     if (isGameOver) {
       soundManager.play('gameOver');
-      hapticNotify(Haptics.NotificationFeedbackType.Error);
     }
   }, [isGameOver]);
 
-  const addScorePopup = useCallback((text: string, row: number, col: number) => {
+  const pushPopup = useCallback((text: string, cx: number, cy: number, tier: PraiseTier, ttl = 900) => {
     const popup: ScorePopup = {
       id: `popup_${Date.now()}_${Math.random()}`,
       text,
-      x: col,
-      y: row,
+      x: cx,
+      y: cy,
+      tier,
     };
     setScorePopups((prev) => [...prev, popup]);
     setTimeout(() => {
       setScorePopups((prev) => prev.filter((p) => p.id !== popup.id));
-    }, 1200);
+    }, ttl);
   }, []);
 
   const checkPlacementValid = useCallback(
@@ -146,48 +183,44 @@ export const useGameState = () => {
         if (full) colsToClear.push(x);
       }
 
-      // 3) Score — with combo multiplier + sounds
+      // 3) Score — 1 point per placed cell, with escalating line bonuses × combo
       const placed = shape.matrix.flat().filter((v) => v === 1).length;
       const lines = rowsToClear.length + colsToClear.length;
+
+      // 1:1 — 4-cell square gives 4 points, 5-cell line gives 5, etc.
+      const placeScore = placed;
 
       if (lines > 0) {
         const newCombo = comboRef.current + 1;
         comboRef.current = newCombo;
         setCombo(newCombo);
+        movesSinceClearRef.current = 0;
 
         const multiplier = Math.min(newCombo, 5);
-        const lineScore = lines * 100 * multiplier;
-        const totalScore = placed * 10 + lineScore;
-        setScore((s) => s + totalScore);
 
-        // Sound + haptic: combo or clear
+        // Escalating: 1 line = 10, 2 = 35, 3 = 80, 4 = 150, 5+ adds 70 each.
+        // Multi-line clears in a single move get disproportionately rewarded.
+        let lineBonus = 0;
+        for (let i = 0; i < lines; i++) {
+          lineBonus += LINE_BONUSES[Math.min(i, LINE_BONUSES.length - 1)];
+        }
+        lineBonus *= multiplier;
+
+        setScore((s) => s + placeScore + lineBonus);
+
         if (newCombo > 1) {
           soundManager.play('combo');
-          haptic(Haptics.ImpactFeedbackStyle.Heavy);
         } else {
           soundManager.play('clear');
-          haptic(Haptics.ImpactFeedbackStyle.Medium);
         }
 
-        // Score popup at center of cleared area
-        const centerRow = rowsToClear.length > 0
-          ? rowsToClear[Math.floor(rowsToClear.length / 2)]
-          : 4;
-        const centerCol = colsToClear.length > 0
-          ? colsToClear[Math.floor(colsToClear.length / 2)]
-          : 4;
-        const comboText = newCombo > 1
-          ? `+${totalScore}  x${newCombo} COMBO!`
-          : `+${totalScore}`;
-        addScorePopup(comboText, centerRow, centerCol);
       } else {
-        setScore((s) => s + placed * 10);
+        setScore((s) => s + placeScore);
         comboRef.current = 0;
         setCombo(0);
+        movesSinceClearRef.current += 1;
 
-        // Sound + haptic: simple place
         soundManager.play('place');
-        haptic(Haptics.ImpactFeedbackStyle.Light);
       }
 
       // 4) Collect cells to clear WITH their colors, then IMMEDIATELY clear the grid
@@ -211,9 +244,42 @@ export const useGameState = () => {
         cleared.forEach(({ row, col }) => { newGrid[row][col] = null; });
         setGrid(newGrid);
 
-        // Set the visual overlay for animation (matches Board's 350ms anim)
+        // Visual overlay for animation (matches Board's 200ms anim)
         setJustCleared(cleared);
-        setTimeout(() => setJustCleared([]), 400);
+        setTimeout(() => setJustCleared([]), 230);
+
+        // Praise popup — positioned at centroid of cleared cells
+        const newCombo = comboRef.current;
+        const lang = getLang();
+        const cx = cleared.reduce((s, c) => s + c.col, 0) / cleared.length;
+        const cy = cleared.reduce((s, c) => s + c.row, 0) / cleared.length;
+
+        // Update cumulative line counter and check if we just crossed a
+        // theme-milestone boundary (multiple of LINES_PER_THEME).
+        const prevTotal = totalLinesClearedRef.current;
+        totalLinesClearedRef.current = prevTotal + lines;
+        const hitMilestone =
+          Math.floor(totalLinesClearedRef.current / LINES_PER_THEME) >
+          Math.floor(prevTotal / LINES_PER_THEME);
+
+        // Perfect clear detection (board fully empty after this clear)
+        const isPerfectClear = newGrid.flat().filter((c) => c !== null).length === 0;
+
+        // Theme rotation fires on EITHER trigger. De-duped so overlapping
+        // events (perfect clear that also crosses a milestone) animate once.
+        if (isPerfectClear || hitMilestone) {
+          onThemeMilestoneRef.current?.();
+        }
+
+        if (isPerfectClear) {
+          // Delay slightly so the perfect word doesn't collide with clear flash
+          setTimeout(() => {
+            pushPopup(randomPerfect(lang), 3.5, 3.5, 'perfect', 1400);
+          }, 180);
+        } else {
+          const { text, tier } = randomPraise(newCombo, lang);
+          pushPopup(text, cx, cy, tier);
+        }
       } else {
         setGrid(newGrid);
       }
@@ -222,15 +288,23 @@ export const useGameState = () => {
       setBlocks((prev) => {
         const newBlocks = prev.map((b) => (b && b.instanceId === shape.instanceId ? null : b));
         if (newBlocks.every((b) => b === null)) {
-          // Generate new blocks that are playable on the current grid
-          return getRandomShapes(3, newGrid);
+          // Generate new blocks that are playable on the current grid.
+          // Pity fires on either of two triggers:
+          //   (1) reactive — player hasn't cleared for PITY_THRESHOLD moves
+          //   (2) pre-emptive — grid is past the critical fill mark and the
+          //       player is in serious danger of losing on the next draw.
+          const filled = 64 - newGrid.flat().filter((c) => c === null).length;
+          const pity =
+            movesSinceClearRef.current >= PITY_THRESHOLD ||
+            filled >= CRITICAL_FILLED_CELLS;
+          return getRandomShapes(3, newGrid, { pity });
         }
         return newBlocks;
       });
 
       return true;
     },
-    [checkPlacementValid, addScorePopup]
+    [checkPlacementValid, pushPopup]
   );
 
   // Game-over
@@ -252,17 +326,15 @@ export const useGameState = () => {
 
   useEffect(() => {
     if (justCleared.length === 0) {
-      // Defer game-over check to avoid blocking the frame that just cleared the animation
-      const timerId = setTimeout(() => {
-        requestAnimationFrame(() => {
-          setIsGameOver(checkGameOver(grid, blocks));
-        });
-      }, 50);
-      return () => clearTimeout(timerId);
+      const raf = requestAnimationFrame(() => {
+        setIsGameOver(checkGameOver(grid, blocks));
+      });
+      return () => cancelAnimationFrame(raf);
     }
   }, [grid, blocks, justCleared, checkGameOver]);
 
-  const restart = () => {
+  const restart = useCallback(() => {
+    resetShapeMemory();
     setGrid(Array(8).fill(null).map(() => Array(8).fill(null)));
     setScore(0);
     setBlocks(getRandomShapes(3) as (InstanceShape | null)[]);
@@ -270,12 +342,44 @@ export const useGameState = () => {
     setJustCleared([]);
     setCombo(0);
     comboRef.current = 0;
+    movesSinceClearRef.current = 0;
+    totalLinesClearedRef.current = 0;
     setScorePopups([]);
-  };
+  }, []);
+
+  /** Revive: clear the bottom 3 rows + regenerate fitting blocks.
+   *  Called after the user watches a rewarded ad. */
+  const revive = useCallback(() => {
+    const current = gridRef.current;
+    const cleared: ClearedCell[] = [];
+    const newGrid = current.map((row, y) =>
+      row.map((cell, x) => {
+        if (y >= 5 && cell !== null) {
+          cleared.push({ row: y, col: x, color: cell });
+          return null;
+        }
+        return cell;
+      })
+    );
+
+    setGrid(newGrid);
+    if (cleared.length > 0) {
+      setJustCleared(cleared);
+      setTimeout(() => setJustCleared([]), 230);
+    }
+    // Revive resets momentum — fresh blocks, pity counter goes back to 0
+    // so the player gets a clean slate rather than an instant boost.
+    setBlocks(getRandomShapes(3, newGrid) as (InstanceShape | null)[]);
+    setIsGameOver(false);
+    setCombo(0);
+    comboRef.current = 0;
+    movesSinceClearRef.current = 0;
+    soundManager.play('clear');
+  }, []);
 
   return {
     grid, score, bestScore, blocks, isGameOver, justCleared,
     combo, scorePopups,
-    checkPlacementValid, placeBlock, restart,
+    checkPlacementValid, placeBlock, restart, revive,
   };
 };

@@ -1,8 +1,7 @@
 import React, { useRef, useMemo } from 'react';
 import { View, PanResponder, StyleProp, ViewStyle } from 'react-native';
 import { InstanceShape } from '../constants/shapes';
-import { CELL_SIZE, THEME, TRAY_SCALE, BOARD_SIZE } from '../constants/theme';
-import { JellyCell } from './JellyCell';
+import { CELL_SIZE, THEME, TRAY_SCALE, BOARD_SIZE, useThemeTick } from '../constants/theme';
 
 interface DraggableBlockProps {
   shape: InstanceShape;
@@ -10,39 +9,77 @@ interface DraggableBlockProps {
   onDragStart: (shape: InstanceShape, pageX: number, pageY: number, localX: number, localY: number) => void;
   onDragMove: (pageX: number, pageY: number) => void;
   onDragEnd: (pageX: number, pageY: number) => void;
+  onDragCancel?: () => void;
   style?: StyleProp<ViewStyle>;
 }
 
-/** Renders a shape at FULL (1:1 grid) size */
-const RenderShape: React.FC<{ shape: InstanceShape }> = ({ shape }) => (
-  <View style={{ flexDirection: 'column' }}>
-    {shape.matrix.map((row, y) => (
-      <View key={y} style={{ flexDirection: 'row' }}>
-        {row.map((cell, x) =>
-          cell ? (
-            <JellyCell key={x} filled color={THEME.jellyColors[shape.colorIndex]} />
-          ) : (
-            <View key={x} style={{ width: CELL_SIZE, height: CELL_SIZE }} />
-          )
-        )}
-      </View>
-    ))}
-  </View>
-);
+/**
+ * Full-size floating drag portal. Each filled cell renders independently
+ * with the same chamfered bevel used on the board so the dragged piece
+ * visually matches what's about to land on the grid.
+ */
+const RenderShapeInner: React.FC<{ shape: InstanceShape }> = ({ shape }) => {
+  useThemeTick();
+  const color = THEME.jellyColors[shape.colorIndex];
+  const gap  = 1;
+  const inner = CELL_SIZE - gap * 2;
+  const bevelV = Math.max(3, Math.round(inner * 0.115));
+  const bevelH = Math.max(2, Math.round(inner * 0.07));
+  const corner = Math.max(4, Math.round(inner * 0.13));
 
-/** Renders a shape scaled down for the tray preview, auto-fits wide shapes */
-const RenderShapeScaled: React.FC<{ shape: InstanceShape }> = ({ shape }) => {
+  return (
+    <View style={{ flexDirection: 'column' }}>
+      {shape.matrix.map((row, y) => (
+        <View key={y} style={{ flexDirection: 'row' }}>
+          {row.map((c, x) =>
+            c ? (
+              <View
+                key={x}
+                style={{
+                  width: inner,
+                  height: inner,
+                  margin: gap,
+                  backgroundColor: color,
+                  borderRadius: corner,
+                  borderTopWidth:    bevelV,
+                  borderBottomWidth: bevelV,
+                  borderLeftWidth:   bevelH,
+                  borderRightWidth:  bevelH,
+                  borderTopColor:    'rgba(255,255,255,0.45)',
+                  borderLeftColor:   'rgba(255,255,255,0.28)',
+                  borderBottomColor: 'rgba(0,0,0,0.42)',
+                  borderRightColor:  'rgba(0,0,0,0.24)',
+                }}
+              />
+            ) : (
+              <View key={x} style={{ width: CELL_SIZE, height: CELL_SIZE }} />
+            )
+          )}
+        </View>
+      ))}
+    </View>
+  );
+};
+const RenderShape = React.memo(RenderShapeInner);
+
+/** Tray preview — smaller, scaled to fit the slot. Same bevel recipe as the
+ *  board so the tray piece reads as a preview of its placed form. */
+const RenderShapeScaledInner: React.FC<{ shape: InstanceShape }> = ({ shape }) => {
+  useThemeTick();
   const baseCellSize = CELL_SIZE * TRAY_SCALE;
-  const scaledMargin = 0.4;
 
-  // Auto-shrink if shape is too wide or tall for 1/3 of the screen
   const cols = shape.matrix[0].length;
   const rows = shape.matrix.length;
-  const maxSlotSize = (BOARD_SIZE - 16) / 3 - 20; // approx slot width minus padding
-  const naturalWidth = cols * (baseCellSize + scaledMargin * 2);
-  const naturalHeight = rows * (baseCellSize + scaledMargin * 2);
+  const maxSlotSize = (BOARD_SIZE - 16) / 3 - 20;
+  const cellMargin = 1;
+  const naturalWidth = cols * (baseCellSize + cellMargin * 2);
+  const naturalHeight = rows * (baseCellSize + cellMargin * 2);
   const fitScale = Math.min(1, maxSlotSize / Math.max(naturalWidth, naturalHeight));
   const scaledCell = baseCellSize * fitScale;
+  const bevelV = Math.max(2.5, scaledCell * 0.115);
+  const bevelH = Math.max(2,   scaledCell * 0.07);
+  const corner = Math.max(3,   scaledCell * 0.13);
+  const color  = THEME.jellyColors[shape.colorIndex];
 
   return (
     <View style={{ flexDirection: 'column' }}>
@@ -55,19 +92,26 @@ const RenderShapeScaled: React.FC<{ shape: InstanceShape }> = ({ shape }) => {
                 style={{
                   width: scaledCell,
                   height: scaledCell,
-                  margin: scaledMargin,
-                  borderRadius: 4,
-                  backgroundColor: THEME.jellyColors[shape.colorIndex],
-                  // 3D jelly effect
-                  borderWidth: 1.5,
-                  borderTopColor: 'rgba(255,255,255,0.45)',
-                  borderLeftColor: 'rgba(255,255,255,0.3)',
-                  borderBottomColor: 'rgba(0,0,0,0.15)',
-                  borderRightColor: 'rgba(0,0,0,0.1)',
+                  margin: cellMargin,
+                  backgroundColor: color,
+                  borderRadius: corner,
+                  borderTopWidth:    bevelV,
+                  borderBottomWidth: bevelV,
+                  borderLeftWidth:   bevelH,
+                  borderRightWidth:  bevelH,
+                  borderTopColor:    'rgba(255,255,255,0.45)',
+                  borderLeftColor:   'rgba(255,255,255,0.28)',
+                  borderBottomColor: 'rgba(0,0,0,0.42)',
+                  borderRightColor:  'rgba(0,0,0,0.24)',
+                  elevation: 2,
+                  shadowColor: '#000',
+                  shadowOpacity: 0.22,
+                  shadowOffset: { width: 0, height: 2 },
+                  shadowRadius: 4,
                 }}
               />
             ) : (
-              <View key={x} style={{ width: scaledCell, height: scaledCell, margin: scaledMargin }} />
+              <View key={x} style={{ width: scaledCell, height: scaledCell, margin: cellMargin }} />
             )
           )}
         </View>
@@ -75,6 +119,7 @@ const RenderShapeScaled: React.FC<{ shape: InstanceShape }> = ({ shape }) => {
     </View>
   );
 };
+const RenderShapeScaled = React.memo(RenderShapeScaledInner);
 
 const DraggableBlockInner: React.FC<DraggableBlockProps> = ({
   shape,
@@ -82,10 +127,11 @@ const DraggableBlockInner: React.FC<DraggableBlockProps> = ({
   onDragStart,
   onDragMove,
   onDragEnd,
+  onDragCancel,
   style,
 }) => {
-  const cbRef = useRef({ onDragStart, onDragMove, onDragEnd, shape });
-  cbRef.current = { onDragStart, onDragMove, onDragEnd, shape };
+  const cbRef = useRef({ onDragStart, onDragMove, onDragEnd, onDragCancel, shape });
+  cbRef.current = { onDragStart, onDragMove, onDragEnd, onDragCancel, shape };
 
   const panResponder = useMemo(
     () =>
@@ -102,9 +148,13 @@ const DraggableBlockInner: React.FC<DraggableBlockProps> = ({
         onPanResponderRelease: (e) => {
           cbRef.current.onDragEnd(e.nativeEvent.pageX, e.nativeEvent.pageY);
         },
-        onPanResponderTerminate: (e) => {
-          cbRef.current.onDragEnd(e.nativeEvent.pageX, e.nativeEvent.pageY);
+        // Another responder stole the gesture (e.g. OS interruption) —
+        // cancel without placing. Otherwise a block would snap into wherever
+        // the finger happened to be when the gesture was hijacked.
+        onPanResponderTerminate: () => {
+          cbRef.current.onDragCancel?.();
         },
+        onPanResponderTerminationRequest: () => false,
       }),
     []
   );
@@ -130,4 +180,5 @@ const DraggableBlockInner: React.FC<DraggableBlockProps> = ({
   );
 };
 
-export const DraggableBlock = Object.assign(DraggableBlockInner, { RenderShape });
+const MemoDraggable = React.memo(DraggableBlockInner);
+export const DraggableBlock = Object.assign(MemoDraggable, { RenderShape });

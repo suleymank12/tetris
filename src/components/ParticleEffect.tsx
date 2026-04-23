@@ -13,8 +13,8 @@ interface ParticleEffectProps {
   particles: Particle[];
 }
 
-// Max particles to prevent lag on multi-line clears
-const MAX_PARTICLES = 12;
+// Max particle bursts — fewer mount = less JS work during clear
+const MAX_PARTICLES = 6;
 
 /** Renders animated particles that burst outward from cleared cells */
 export const ParticleEffect: React.FC<ParticleEffectProps> = ({ particles }) => {
@@ -29,10 +29,12 @@ export const ParticleEffect: React.FC<ParticleEffectProps> = ({ particles }) => 
   );
 };
 
-/** A single cell's particle burst — 4 tiny dots that fly outward */
+const BURST_COUNT = 3;
+
+/** A single cell's particle burst — tiny dots that fly outward */
 const ParticleBurst: React.FC<{ x: number; y: number; color: string }> = ({ x, y, color }) => {
   const anims = useRef(
-    Array.from({ length: 4 }, () => ({
+    Array.from({ length: BURST_COUNT }, () => ({
       pos: new Animated.ValueXY({ x: 0, y: 0 }),
       opacity: new Animated.Value(1),
     }))
@@ -40,27 +42,29 @@ const ParticleBurst: React.FC<{ x: number; y: number; color: string }> = ({ x, y
 
   useEffect(() => {
     const animations = anims.map((a, i) => {
-      const angle = (Math.PI * 2 * i) / 4 + Math.random() * 0.8;
-      const distance = 18 + Math.random() * 28;
+      const angle = (Math.PI * 2 * i) / BURST_COUNT + Math.random() * 0.6;
+      const distance = 16 + Math.random() * 22;
 
       return Animated.parallel([
         Animated.timing(a.pos, {
           toValue: {
             x: Math.cos(angle) * distance,
-            y: Math.sin(angle) * distance - 10,
+            y: Math.sin(angle) * distance - 8,
           },
-          duration: 350,
+          duration: 220,
           useNativeDriver: true,
         }),
         Animated.timing(a.opacity, {
           toValue: 0,
-          duration: 380,
+          duration: 240,
           useNativeDriver: true,
         }),
       ]);
     });
 
-    Animated.stagger(20, animations).start();
+    const composite = Animated.stagger(12, animations);
+    composite.start();
+    return () => composite.stop();
   }, []);
 
   const centerX = x * CELL_SIZE + CELL_SIZE / 2;

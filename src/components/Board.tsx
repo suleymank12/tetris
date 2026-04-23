@@ -26,42 +26,75 @@ export interface BoardRef {
   measureBoard: () => Promise<{ x: number; y: number; width: number; height: number }>;
 }
 
-/** Animated floating score popup */
-const ScorePopupView: React.FC<{ popup: ScorePopup }> = ({ popup }) => {
+/** Animated praise popup — bursts in with a spring, floats up, fades out.
+ *  Style is tiered: bigger combos get bigger, brighter, more dramatic text. */
+const PRAISE_STYLES: Record<string, {
+  fontSize: number; color: string; shadowColor: string; shadowRadius: number; floatUp: number;
+}> = {
+  clear:    { fontSize: 22, color: '#FFFFFF', shadowColor: 'rgba(0,0,0,0.7)',    shadowRadius: 6,  floatUp: 56 },
+  combo:    { fontSize: 28, color: '#FFE47A', shadowColor: 'rgba(255,170,0,0.7)',shadowRadius: 12, floatUp: 70 },
+  bigCombo: { fontSize: 34, color: '#FFD700', shadowColor: 'rgba(255,120,0,0.9)',shadowRadius: 18, floatUp: 84 },
+  perfect:  { fontSize: 44, color: '#FFFFFF', shadowColor: 'rgba(255,215,0,1)',  shadowRadius: 28, floatUp: 30 },
+};
+
+const PraisePopupView: React.FC<{ popup: ScorePopup }> = ({ popup }) => {
   const anim = useRef(new Animated.Value(0)).current;
+  const scale = useRef(new Animated.Value(0)).current;
+  const rotate = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    Animated.timing(anim, {
-      toValue: 1,
-      duration: 1000,
-      useNativeDriver: true,
-    }).start();
+    const duration = popup.tier === 'perfect' ? 1400 : 900;
+
+    Animated.parallel([
+      Animated.timing(anim, {
+        toValue: 1,
+        duration,
+        useNativeDriver: true,
+      }),
+      Animated.spring(scale, {
+        toValue: 1,
+        friction: 4,
+        tension: 220,
+        useNativeDriver: true,
+      }),
+      Animated.sequence([
+        Animated.timing(rotate, { toValue: 1, duration: 80, useNativeDriver: true }),
+        Animated.spring(rotate, { toValue: 0, friction: 3, tension: 180, useNativeDriver: true }),
+      ]),
+    ]).start();
   }, []);
 
-  const isCombo = popup.text.includes('COMBO');
+  const s = PRAISE_STYLES[popup.tier] ?? PRAISE_STYLES.clear;
+  const tiltDeg = popup.tier === 'perfect' ? 0 : 6;
 
   return (
     <Animated.View
       style={[
-        styles.scorePopup,
+        styles.praisePopup,
         {
-          left: popup.x * CELL_SIZE,
-          top: popup.y * CELL_SIZE,
+          left: popup.x * CELL_SIZE - CELL_SIZE * 1.5,
+          top: popup.y * CELL_SIZE - CELL_SIZE * 0.2,
           opacity: anim.interpolate({
-            inputRange: [0, 0.15, 0.6, 1],
+            inputRange: [0, 0.1, 0.65, 1],
             outputRange: [0, 1, 1, 0],
           }),
           transform: [
             {
               translateY: anim.interpolate({
                 inputRange: [0, 1],
-                outputRange: [0, -70],
+                outputRange: [0, -s.floatUp],
               }),
             },
             {
-              scale: anim.interpolate({
-                inputRange: [0, 0.12, 0.25, 1],
-                outputRange: [0.4, 1.4, 1, 0.85],
+              scale: scale.interpolate({
+                inputRange: [0, 1],
+                outputRange: [0.3, 1],
+              }),
+            },
+            {
+              rotate: rotate.interpolate({
+                inputRange: [0, 1],
+                outputRange: ['0deg', `${tiltDeg}deg`],
               }),
             },
           ],
@@ -71,9 +104,15 @@ const ScorePopupView: React.FC<{ popup: ScorePopup }> = ({ popup }) => {
     >
       <Text
         style={[
-          styles.scorePopupText,
-          isCombo && styles.comboPopupText,
+          styles.praisePopupText,
+          {
+            fontSize: s.fontSize,
+            color: s.color,
+            textShadowColor: s.shadowColor,
+            textShadowRadius: s.shadowRadius,
+          },
         ]}
+        numberOfLines={1}
       >
         {popup.text}
       </Text>
@@ -81,7 +120,7 @@ const ScorePopupView: React.FC<{ popup: ScorePopup }> = ({ popup }) => {
   );
 };
 
-export const Board = forwardRef<BoardRef, BoardProps>(
+const BoardInner = forwardRef<BoardRef, BoardProps>(
   ({ grid, justCleared, ghost, combo, scorePopups }, ref) => {
     const boardRef = useRef<View>(null);
 
@@ -95,51 +134,53 @@ export const Board = forwardRef<BoardRef, BoardProps>(
 
     useEffect(() => {
       if (justCleared.length > 0) {
-        // ── Particles burst ──
         setParticles(createParticles(justCleared));
 
-        // ── Clear overlay: simple pop out ──
         clearAnim.setValue(1);
         Animated.timing(clearAnim, {
           toValue: 0,
-          duration: 350,
+          duration: 200,
           useNativeDriver: true,
         }).start();
 
-        // ── Flash overlay ──
-        flashAnim.setValue(0.4);
+        flashAnim.setValue(0.35);
         Animated.timing(flashAnim, {
           toValue: 0,
-          duration: 250,
+          duration: 140,
           useNativeDriver: true,
         }).start();
 
-        // ── Screen shake on combo ──
-        if (combo > 1) {
-          const intensity = Math.min(combo * 2, 8);
-          Animated.sequence([
-            Animated.timing(shakeAnim, { toValue: intensity, duration: 30, useNativeDriver: true }),
-            Animated.timing(shakeAnim, { toValue: -intensity, duration: 30, useNativeDriver: true }),
-            Animated.timing(shakeAnim, { toValue: intensity * 0.5, duration: 30, useNativeDriver: true }),
-            Animated.timing(shakeAnim, { toValue: 0, duration: 30, useNativeDriver: true }),
-          ]).start();
-        }
+        // Shake always fires on clears — intensity scales with combo.
+        // Base shake on single clear is subtle; combos punch harder.
+        const intensity = Math.min(3 + combo * 2, 12);
+        Animated.sequence([
+          Animated.timing(shakeAnim, { toValue: intensity,        duration: 18, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: -intensity,       duration: 18, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: intensity * 0.55, duration: 18, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: -intensity * 0.3, duration: 18, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: 0,                duration: 18, useNativeDriver: true }),
+        ]).start();
 
-        // Cleanup particles after animation
-        setTimeout(() => setParticles([]), 500);
+        setTimeout(() => setParticles([]), 280);
       }
-    }, [justCleared]);
+    }, [justCleared, combo]);
 
     useImperativeHandle(ref, () => ({
       measureBoard: () =>
         new Promise((resolve) => {
-          boardRef.current?.measure((_x, _y, width, height, pageX, pageY) => {
+          const view = boardRef.current;
+          if (!view) {
+            // Ref not mounted yet — resolve with zero layout rather than never.
+            resolve({ x: 0, y: 0, width: 0, height: 0 });
+            return;
+          }
+          view.measure((_x, _y, width, height, pageX, pageY) => {
             resolve({ x: pageX, y: pageY, width, height });
           });
         }),
-    }));
+    }), []);
 
-    // Ghost lookup — memoized
+    // Ghost lookup — memoized. Map key is `${x},${y}`, value is the ghost cell color.
     const ghostSet = useMemo(() => {
       const map = new Map<string, string>();
       if (ghost) {
@@ -214,15 +255,17 @@ export const Board = forwardRef<BoardRef, BoardProps>(
           {/* Particles */}
           <ParticleEffect particles={particles} />
 
-          {/* Score popups */}
+          {/* Praise popups (Nice! / Excellent! / PERFECT! etc.) */}
           {scorePopups.map((popup) => (
-            <ScorePopupView key={popup.id} popup={popup} />
+            <PraisePopupView key={popup.id} popup={popup} />
           ))}
         </View>
       </Animated.View>
     );
   }
 );
+
+export const Board = React.memo(BoardInner) as typeof BoardInner;
 
 const styles = StyleSheet.create({
   container: {
@@ -246,26 +289,17 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     zIndex: 40,
   },
-  scorePopup: {
+  praisePopup: {
     position: 'absolute',
     zIndex: 200,
     alignItems: 'center',
     justifyContent: 'center',
     width: CELL_SIZE * 4,
-    marginLeft: -CELL_SIZE,
   },
-  scorePopupText: {
-    fontSize: 20,
+  praisePopupText: {
     fontWeight: '900',
-    color: '#FFFFFF',
-    textShadowColor: 'rgba(0,0,0,0.6)',
+    letterSpacing: 0.5,
     textShadowOffset: { width: 0, height: 2 },
-    textShadowRadius: 6,
-  },
-  comboPopupText: {
-    fontSize: 24,
-    color: '#FFD700',
-    textShadowColor: 'rgba(255,100,0,0.5)',
-    textShadowRadius: 8,
+    textAlign: 'center',
   },
 });

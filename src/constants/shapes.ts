@@ -1,5 +1,10 @@
 export type ShapeMatrix = number[][];
 
+// Grid cell value seen by the shape algorithm — accepts either the game's
+// colorIndex-based grid (number | null) or the internal `'x'` marker used
+// during placement simulation. The algorithm only cares about null vs non-null.
+type GridCell = string | number | null;
+
 export interface ShapeDef {
   id: string;
   matrix: ShapeMatrix;
@@ -20,9 +25,11 @@ export interface ShapeDef {
 // Divide by rotation count to get per-shape weight below.
 export const SHAPES: ShapeDef[] = [
   // ── Singles & tiny ──
-  { id: 'dot',       matrix: [[1]],                                              colorIndex: 0, weight: 5 },
-  { id: '1x2',       matrix: [[1], [1]],                                         colorIndex: 3, weight: 3 },
-  { id: '2x1',       matrix: [[1, 1]],                                           colorIndex: 4, weight: 3 },
+  // dot weight intentionally low: playtesters reported it appearing too often
+  // and breaking flow. 1x2/2x1 nudged up to keep the small-piece pool healthy.
+  { id: 'dot',       matrix: [[1]],                                              colorIndex: 0, weight: 2 },
+  { id: '1x2',       matrix: [[1], [1]],                                         colorIndex: 3, weight: 3.5 },
+  { id: '2x1',       matrix: [[1, 1]],                                           colorIndex: 4, weight: 3.5 },
   { id: '1x3',       matrix: [[1], [1], [1]],                                    colorIndex: 5, weight: 2 },
   { id: '3x1',       matrix: [[1, 1, 1]],                                        colorIndex: 6, weight: 2 },
 
@@ -62,11 +69,15 @@ export const SHAPES: ShapeDef[] = [
   { id: 'Z-r1',      matrix: [[0, 1], [1, 1], [1, 0]],                          colorIndex: 3, weight: 1.5 },
 
   // ── 3x3 square ──
-  { id: '3x3',       matrix: [[1, 1, 1], [1, 1, 1], [1, 1, 1]],                 colorIndex: 4, weight: 2.5 },
+  // Seyrek tutuluyor: 9 hücre, perfect 3×3 delik gerekir — yüksek risk,
+  // sürpriz-değer parça olarak kalması nadir gelmesine bağlı.
+  { id: '3x3',       matrix: [[1, 1, 1], [1, 1, 1], [1, 1, 1]],                 colorIndex: 4, weight: 1.2 },
 
-  // ── 2x3 / 3x2 rectangles (family weight 1 ÷ 2) ──
-  { id: '2x3',       matrix: [[1, 1], [1, 1], [1, 1]],                           colorIndex: 5, weight: 0.5 },
-  { id: '3x2',       matrix: [[1, 1, 1], [1, 1, 1]],                             colorIndex: 6, weight: 0.5 },
+  // ── 2x3 / 3x2 rectangles (family weight 3 ÷ 2) ──
+  // Dikdörtgen, planlaması kolay, tek hamlede 6 hücre → iki yarım satırı
+  // birlikte başlatır (combo fırsatı). 3x3'ten belirgin daha sık gelir.
+  { id: '2x3',       matrix: [[1, 1], [1, 1], [1, 1]],                           colorIndex: 5, weight: 1.5 },
+  { id: '3x2',       matrix: [[1, 1, 1], [1, 1, 1]],                             colorIndex: 6, weight: 1.5 },
 
   // ── Corner 3-cell (4 rotations, family weight 5 ÷ 4) ──
   { id: 'corner-r0', matrix: [[1, 1], [1, 0]],                                   colorIndex: 1, weight: 1.25 },
@@ -86,6 +97,10 @@ export interface ShapeGenOptions {
    *  current grid — used by the hook when the player hasn't cleared in a
    *  while. Invisible to the user; nudges, never scripts. */
   pity?: boolean;
+  /** True during the onboarding window (before the player's first few line
+   *  clears). Biases toward line-building pieces and away from jam-prone
+   *  S/Z/T so the first few clears arrive quickly and the player hooks in. */
+  warmup?: boolean;
 }
 
 // ─── Cross-batch memory ───
@@ -93,6 +108,17 @@ export interface ShapeGenOptions {
 // them. Keeps block variety feeling "fresh" without being deterministic.
 const RECENT_MEMORY = 6;
 let recentShapeIds: string[] = [];
+
+// ─── Warm-up shape categories ───
+// Straight lines build clean rows/columns — the fastest path to a first clear.
+const LINE_BUILDER_IDS = new Set(['1x3', '3x1', '1x4', '4x1', '1x5', '5x1']);
+// S/Z/T rotations create awkward 1-cell holes — the main source of early-game
+// frustration for new players. Down-weighted during warm-up.
+const JAM_PRONE_IDS = new Set([
+  'T-r0', 'T-r1', 'T-r2', 'T-r3',
+  'S-r0', 'S-r1',
+  'Z-r0', 'Z-r1',
+]);
 
 // ─── Weighted random selection ───
 function weightedRandom(shapes: ShapeDef[]): ShapeDef {
@@ -131,7 +157,7 @@ function shapeSize(shape: ShapeDef): number {
 }
 
 /** Check if a shape can be placed at (x, y) on the grid */
-function canPlaceAt(shape: ShapeDef, x: number, y: number, grid: (string | null)[][]): boolean {
+function canPlaceAt(shape: ShapeDef, x: number, y: number, grid: GridCell[][]): boolean {
   for (let sy = 0; sy < shape.matrix.length; sy++) {
     for (let sx = 0; sx < shape.matrix[sy].length; sx++) {
       if (shape.matrix[sy][sx]) {
@@ -145,7 +171,7 @@ function canPlaceAt(shape: ShapeDef, x: number, y: number, grid: (string | null)
 }
 
 /** Check if a shape can be placed anywhere on the grid */
-function canFitOnGrid(shape: ShapeDef, grid: (string | null)[][]): boolean {
+function canFitOnGrid(shape: ShapeDef, grid: GridCell[][]): boolean {
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 8; x++) {
       if (canPlaceAt(shape, x, y, grid)) return true;
@@ -155,7 +181,7 @@ function canFitOnGrid(shape: ShapeDef, grid: (string | null)[][]): boolean {
 }
 
 /** Place a shape and clear completed rows/columns — mirrors real game logic */
-function simulatePlace(shape: ShapeDef, x: number, y: number, grid: (string | null)[][]): (string | null)[][] {
+function simulatePlace(shape: ShapeDef, x: number, y: number, grid: GridCell[][]): GridCell[][] {
   const g = grid.map((r) => r.slice());
   for (let sy = 0; sy < shape.matrix.length; sy++) {
     for (let sx = 0; sx < shape.matrix[sy].length; sx++) {
@@ -182,7 +208,7 @@ function simulatePlace(shape: ShapeDef, x: number, y: number, grid: (string | nu
  * Simulates line clears between placements — reflects real gameplay.
  * Early-exits as soon as one valid ordering is found.
  */
-function canFitAll(shapes: ShapeDef[], grid: (string | null)[][]): boolean {
+function canFitAll(shapes: ShapeDef[], grid: GridCell[][]): boolean {
   if (shapes.length === 0) return true;
   for (let i = 0; i < shapes.length; i++) {
     const shape = shapes[i];
@@ -199,8 +225,68 @@ function canFitAll(shapes: ShapeDef[], grid: (string | null)[][]): boolean {
   return false;
 }
 
+/**
+ * Evaluate a batch of shapes: explores placement orderings and returns the
+ * best achievable final-empty-count plus whether any ordering triggers a
+ * line clear. Used in lookahead mode to pick the batch that leaves the
+ * healthiest grid state — "fits" alone is not enough on a busy board.
+ *
+ * Capped at MAX_BRANCHES to keep worst-case runtime bounded.
+ */
+function evaluateBatch(
+  shapes: ShapeDef[],
+  grid: GridCell[][]
+): { fits: boolean; bestFinalEmpty: number; hadClear: boolean } {
+  let bestFinalEmpty = -1;
+  let hadClear = false;
+  let branches = 0;
+  // Tight cap so refill never blocks the UI noticeably. Empirically 600
+  // branches already covers "did any ordering trigger a clear" for busy
+  // grids — higher cap returns diminishing value at a visible latency cost.
+  const MAX_BRANCHES = 600;
+
+  function recurse(
+    remaining: ShapeDef[],
+    g: GridCell[][],
+    clearedSoFar: boolean
+  ): void {
+    if (branches > MAX_BRANCHES) return;
+    if (remaining.length === 0) {
+      const finalEmpty = countEmpty(g);
+      if (finalEmpty > bestFinalEmpty) bestFinalEmpty = finalEmpty;
+      if (clearedSoFar) hadClear = true;
+      return;
+    }
+    for (let i = 0; i < remaining.length; i++) {
+      const shape = remaining[i];
+      const rest = remaining.slice(0, i).concat(remaining.slice(i + 1));
+      const size = shapeSize(shape);
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 8; x++) {
+          if (branches > MAX_BRANCHES) return;
+          if (canPlaceAt(shape, x, y, g)) {
+            branches++;
+            const before = countEmpty(g);
+            const newGrid = simulatePlace(shape, x, y, g);
+            const after = countEmpty(newGrid);
+            const thisClears = after > before - size;
+            recurse(rest, newGrid, clearedSoFar || thisClears);
+          }
+        }
+      }
+    }
+  }
+
+  recurse(shapes, grid, false);
+  return {
+    fits: bestFinalEmpty >= 0,
+    bestFinalEmpty: Math.max(bestFinalEmpty, 0),
+    hadClear,
+  };
+}
+
 /** True if placing this shape somewhere on the grid clears at least one line. */
-function canTriggerClear(shape: ShapeDef, grid: (string | null)[][]): boolean {
+function canTriggerClear(shape: ShapeDef, grid: GridCell[][]): boolean {
   const beforeEmpty = countEmpty(grid);
   const size = shapeSize(shape);
   for (let y = 0; y < 8; y++) {
@@ -217,7 +303,7 @@ function canTriggerClear(shape: ShapeDef, grid: (string | null)[][]): boolean {
 }
 
 /** Count empty cells on grid */
-function countEmpty(grid: (string | null)[][]): number {
+function countEmpty(grid: GridCell[][]): number {
   let count = 0;
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 8; x++) {
@@ -228,8 +314,11 @@ function countEmpty(grid: (string | null)[][]): number {
 }
 
 function toInstance(shape: ShapeDef): InstanceShape {
+  // Matrix shared by reference — it's treated as immutable throughout the
+  // codebase (read-only in placement, rendering, simulation). Skipping the
+  // deep clone cuts ~5-10ms off every shape refill.
   return {
-    ...JSON.parse(JSON.stringify(shape)),
+    ...shape,
     colorIndex: Math.floor(Math.random() * 7),
     instanceId: `shape_${globalShapeId++}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
   };
@@ -239,33 +328,44 @@ function toInstance(shape: ShapeDef): InstanceShape {
  * Generate a set of random shapes with strict playability:
  * - ALL 3 blocks must be placeable sequentially (with line clears considered)
  * - Pool narrows based on grid fullness so tight boards get smaller pieces
+ * - 3x3 excluded at ≤28 empty (needs a perfect 3×3 hole — disproportionate risk)
  * - Variety: at least one small piece + mixed orientations when possible
  * - No-repeat within a batch (never draws the same shape id twice at once)
  * - Cross-batch memory fades recently drawn shapes' weight for fresh feel
- * - Pity boost: when `options.pity`, shapes that can resolve a line on the
- *   current grid get a ~2.6× weight nudge. Invisible to the user.
+ * - Progressive clear boost: clear-capable shapes get 1.3× → 2.0× → 3.0×
+ *   weight nudge as the grid fills; pity bumps the active tier further.
+ * - Lookahead (≤36 empty): evaluates candidate batches by best-achievable
+ *   final grid state, picks the batch that leaves the healthiest board.
+ * - Clear preference (≤30 empty): same as lookahead but strongly prefers
+ *   batches whose placement can trigger a clear — pressure release.
  */
 export const getRandomShapes = (
   count: number = 3,
-  grid?: (string | null)[][],
+  grid?: GridCell[][],
   options: ShapeGenOptions = {}
 ): InstanceShape[] => {
   const empty = grid ? countEmpty(grid) : 64;
 
-  // Progressive difficulty: narrow pool as grid fills up
+  // Progressive difficulty: narrow pool as grid fills up. Thresholds are
+  // tighter than before — real tightness starts around 20 empty cells,
+  // and even 4-cell L/T pieces jam badly at that density.
   let maxCellSize: number;
-  if (empty <= 12)      maxCellSize = 3;   // very tight: tiny pieces only
-  else if (empty <= 20) maxCellSize = 4;   // tight
-  else if (empty <= 32) maxCellSize = 5;   // medium
-  else if (empty <= 40) maxCellSize = 6;   // loose
+  if (empty <= 20)      maxCellSize = 3;   // very tight: tiny pieces only
+  else if (empty <= 28) maxCellSize = 4;   // tight: no T/S/Z/big-L
+  else if (empty <= 36) maxCellSize = 5;   // medium
+  else if (empty <= 44) maxCellSize = 6;   // loose
   else                  maxCellSize = 9;   // open: big pieces (3x3 etc.) eligible
 
-  const basePool = SHAPES.filter((s) => shapeSize(s) <= maxCellSize);
+  // 3x3 is disproportionately dangerous vs other ≥5-cell shapes because
+  // it requires a perfect 3×3 hole. Exclude earlier than the size cap,
+  // and exclude entirely during warm-up (new players can't plan around it).
+  const basePool = SHAPES.filter((s) => {
+    if (shapeSize(s) > maxCellSize) return false;
+    if (s.id === '3x3' && (empty <= 28 || options.warmup)) return false;
+    return true;
+  });
 
-  // Compute line-clear capability ALWAYS when a grid is provided — not just
-  // on pity. Capable shapes get a mild ambient boost (1.3×) that makes
-  // clears feel naturally more frequent, and a strong boost (2.6×) when
-  // pity kicks in to rescue a stuck player.
+  // Per-shape clear-capable tag for weighting.
   let clearCapableIds: Set<string> | null = null;
   if (grid) {
     clearCapableIds = new Set();
@@ -275,7 +375,12 @@ export const getRandomShapes = (
     if (clearCapableIds.size === 0) clearCapableIds = null;
   }
 
-  const clearBoost = options.pity ? 2.6 : 1.3;
+  // Progressive clear boost: stakes rise with grid fullness. Pity bumps
+  // the active tier further so a stuck player gets a stronger rescue.
+  let clearBoost: number;
+  if (empty <= 20)      clearBoost = options.pity ? 3.5 : 3.0;
+  else if (empty <= 32) clearBoost = options.pity ? 2.6 : 2.0;
+  else                  clearBoost = options.pity ? 1.8 : 1.3;
 
   // Compute an effective weight for a shape given current context.
   const computeWeight = (s: ShapeDef): number => {
@@ -294,10 +399,48 @@ export const getRandomShapes = (
       w *= clearBoost;
     }
 
+    // Warm-up bias: favor line-builders, discourage jam-prone S/Z/T so the
+    // first few clears arrive fast and the player gets hooked.
+    if (options.warmup) {
+      if (LINE_BUILDER_IDS.has(s.id))    w *= 1.8;
+      else if (JAM_PRONE_IDS.has(s.id))  w *= 0.5;
+    }
+
+    // Open-grid momentum: on a nearly-empty grid (first 1-2 rounds), give
+    // 2x3/3x2 rectangles an extra nudge — the "one piece, 6 cells" moment
+    // is the most satisfying way to start a run. Fades as grid fills up.
+    if (empty >= 55 && (s.id === '2x3' || s.id === '3x2')) {
+      w *= 1.5;
+    }
+
     return Math.max(0.05, w);
   };
 
-  const maxAttempts = 50;
+  // Lookahead kicks in on busy grids — candidates are scored by the best
+  // final-empty count achievable after placing all 3 blocks. On REALLY busy
+  // grids we also prefer (but don't hard-require) batches whose placement
+  // can trigger at least one clear, so the player has a pressure release.
+  const useLookahead = !!grid && empty <= 36;
+  const preferClear = !!grid && empty <= 30;
+
+  let bestCandidate: {
+    batch: ShapeDef[];
+    finalEmpty: number;
+    hadClear: boolean;
+  } | null = null;
+  const scoreCandidate = (finalEmpty: number, hadClear: boolean): number =>
+    finalEmpty + (preferClear && hadClear ? 1000 : 0);
+
+  // Tighter in lookahead mode since each attempt runs evaluateBatch;
+  // open-grid path is cheap so we keep more attempts for variety.
+  const maxAttempts = useLookahead ? 25 : 40;
+
+  // Hard wall-clock budget for the lookahead path. Even in pathological grid
+  // states where no clear-capable batch exists, the player must never wait
+  // longer than this between tray refills. Measured at the start of the
+  // search loop so variety/composition rejections count toward the budget.
+  const LOOKAHEAD_TIME_BUDGET_MS = 150;
+  const searchStart = Date.now();
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const selected: ShapeDef[] = [];
@@ -314,21 +457,19 @@ export const getRandomShapes = (
       usedIds.add(pick.id);
     }
 
-    // Variety: at least one small piece, ideally mixed orientations
-    const orientations = new Set(selected.map(getOrientation));
+    // Variety: at least one small piece; mixed orientations preferred.
+    // Orientation variety is dropped on very tight grids — fit wins over feel.
     const hasSmall = selected.some((s) => shapeSize(s) <= 3);
     if (!hasSmall) continue;
-    if (attempt < 20 && orientations.size < 2) continue;
+    const orientations = new Set(selected.map(getOrientation));
+    if (attempt < 20 && orientations.size < 2 && empty > 20) continue;
 
     // Batch composition rule — only when the grid is busy (≥ ~40% full).
     // Prevents the unfair "three medium/large blocks at once" game-over
     // without constraining the early, open grid.
     //
     //   • At least one TRUE easy block (size ≤ 2): dot, 1x2 or 2x1.
-    //     Size-3 pieces (L, T, S, Z, corner, 1x3) don't count as easy
-    //     because they frequently jam in tight grids.
     //   • At most one HARD block (size ≥ 5): big L, 2x3, 3x2, 3x3.
-    //     Two hard pieces in one batch on a busy grid is a near-lock.
     if (empty <= 38) {
       const easyCount = selected.filter((s) => shapeSize(s) <= 2).length;
       const hardCount = selected.filter((s) => shapeSize(s) >= 5).length;
@@ -336,16 +477,69 @@ export const getRandomShapes = (
       if (hardCount > 1) continue;
     }
 
-    // Playability: ALL blocks must be placeable in some order (with line clears)
-    if (grid && !canFitAll(selected, grid)) continue;
+    if (!grid) {
+      recentShapeIds = [
+        ...selected.map((s) => s.id),
+        ...recentShapeIds,
+      ].slice(0, RECENT_MEMORY);
+      return selected.map(toInstance);
+    }
 
-    // Commit this draw to recent memory so the next batch prefers variety.
+    if (!useLookahead) {
+      // Open-grid fast path: check playability and commit.
+      if (!canFitAll(selected, grid)) continue;
+      recentShapeIds = [
+        ...selected.map((s) => s.id),
+        ...recentShapeIds,
+      ].slice(0, RECENT_MEMORY);
+      return selected.map(toInstance);
+    }
+
+    // Lookahead path: fast canFitAll pre-check so we don't waste MAX_BRANCHES
+    // worth of recursion on unplayable batches. evaluateBatch runs only on
+    // candidates already known to fit.
+    if (!canFitAll(selected, grid)) continue;
+    const res = evaluateBatch(selected, grid);
+    if (!res.fits) continue;
+
+    const score = scoreCandidate(res.bestFinalEmpty, res.hadClear);
+    const bestScore = bestCandidate
+      ? scoreCandidate(bestCandidate.finalEmpty, bestCandidate.hadClear)
+      : -1;
+    if (score > bestScore) {
+      bestCandidate = {
+        batch: selected,
+        finalEmpty: res.bestFinalEmpty,
+        hadClear: res.hadClear,
+      };
+    }
+
+    // Progressive early exit — three escalating guards so the player is
+    // never kept waiting, regardless of grid pathology:
+    //
+    //   1. attempt >= 15 with a clear-capable candidate (when preferClear) —
+    //      ideal outcome, finish optimizing.
+    //   2. attempt >= 8 with ANY valid candidate — stop hunting for clears
+    //      that may not exist on this grid. First 8 attempts explored
+    //      enough; take what we have.
+    //   3. wall-clock > 150ms with ANY valid candidate — hard time cap so
+    //      pathological grids can't freeze the refill for 2-3 seconds.
+    if (bestCandidate) {
+      const hasClearIfNeeded =
+        !preferClear || bestCandidate.hadClear;
+      if (attempt >= 15 && hasClearIfNeeded) break;
+      if (attempt >= 8) break;
+      if (Date.now() - searchStart >= LOOKAHEAD_TIME_BUDGET_MS) break;
+    }
+  }
+
+  // Commit best candidate from lookahead exploration.
+  if (useLookahead && bestCandidate) {
     recentShapeIds = [
-      ...selected.map((s) => s.id),
+      ...bestCandidate.batch.map((s) => s.id),
       ...recentShapeIds,
     ].slice(0, RECENT_MEMORY);
-
-    return selected.map(toInstance);
+    return bestCandidate.batch.map(toInstance);
   }
 
   // Fallback: build a guaranteed-playable set greedily from small shapes

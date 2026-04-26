@@ -50,7 +50,26 @@ const RenderShapeInner: React.FC<{ shape: InstanceShape }> = ({ shape }) => {
                   borderBottomColor: 'rgba(0,0,0,0.42)',
                   borderRightColor:  'rgba(0,0,0,0.24)',
                 }}
-              />
+              >
+                {/* Sheen + under-shadow — matches JellyCell so the drag
+                    portal reads as the same chunky 3D block about to land. */}
+                <View pointerEvents="none" style={{
+                  position: 'absolute',
+                  top: 0, left: 0, right: 0,
+                  height: '38%',
+                  backgroundColor: 'rgba(255,255,255,0.22)',
+                  borderTopLeftRadius: corner * 0.85,
+                  borderTopRightRadius: corner * 0.85,
+                }} />
+                <View pointerEvents="none" style={{
+                  position: 'absolute',
+                  bottom: 0, left: 0, right: 0,
+                  height: '22%',
+                  backgroundColor: 'rgba(0,0,0,0.22)',
+                  borderBottomLeftRadius: corner * 0.85,
+                  borderBottomRightRadius: corner * 0.85,
+                }} />
+              </View>
             ) : (
               <View key={x} style={{ width: CELL_SIZE, height: CELL_SIZE }} />
             )
@@ -109,7 +128,26 @@ const RenderShapeScaledInner: React.FC<{ shape: InstanceShape }> = ({ shape }) =
                   shadowOffset: { width: 0, height: 2 },
                   shadowRadius: 4,
                 }}
-              />
+              >
+                {/* Sheen + under-shadow — matches JellyCell + drag portal so
+                    the tray preview reads as the same 3D block, just scaled. */}
+                <View pointerEvents="none" style={{
+                  position: 'absolute',
+                  top: 0, left: 0, right: 0,
+                  height: '38%',
+                  backgroundColor: 'rgba(255,255,255,0.22)',
+                  borderTopLeftRadius: corner * 0.85,
+                  borderTopRightRadius: corner * 0.85,
+                }} />
+                <View pointerEvents="none" style={{
+                  position: 'absolute',
+                  bottom: 0, left: 0, right: 0,
+                  height: '22%',
+                  backgroundColor: 'rgba(0,0,0,0.22)',
+                  borderBottomLeftRadius: corner * 0.85,
+                  borderBottomRightRadius: corner * 0.85,
+                }} />
+              </View>
             ) : (
               <View key={x} style={{ width: scaledCell, height: scaledCell, margin: cellMargin }} />
             )

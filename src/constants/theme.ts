@@ -34,6 +34,15 @@ export interface Palette {
   accent: string;                       // Gold / highlight
   comboColor: string;
   jellyColors: string[];                // 7 block colors
+
+  // Optional ambient background particles — only on themes where they fit the
+  // mood (space, neon, snow). Intentionally omitted from Ember/Ocean/Forest
+  // etc. to avoid visual noise on more grounded palettes.
+  ambient?: {
+    kind: 'stars' | 'snow' | 'pulse';
+    color: string;          // particle tint (alpha-blended)
+    count?: number;         // override default count
+  };
 }
 
 // ─── Palettes — rotated on full-board clear ───
@@ -124,6 +133,7 @@ export const PALETTES: Palette[] = [
       '#EC4899', // Magenta
       '#E1BEE7', // Pale violet
     ],
+    ambient: { kind: 'stars', color: 'rgba(255,255,255,0.55)' },
   },
   {
     name: 'Neon',
@@ -145,6 +155,50 @@ export const PALETTES: Palette[] = [
       '#8000FF', // Violet
       '#FF5500', // Electric orange
     ],
+    ambient: { kind: 'pulse', color: 'rgba(0,255,209,0.45)' },
+  },
+  {
+    name: 'Sunset',
+    background:      '#6B2A4E',
+    gradient:        ['#C9417A', '#78244E', '#2E0E26'],
+    boardBackground: '#3A1530',
+    boardFrame:      '#5B2348',
+    cellEmpty:       '#4B1B3C',
+    text:            '#FFFFFF',
+    scoreText:       '#FFFFFF',
+    accent:          '#FFD166',
+    comboColor:      '#FF8C42',
+    jellyColors: [
+      '#FFD166', // Sunlit gold
+      '#FF8C42', // Warm coral
+      '#EF476F', // Deep rose
+      '#FFB4A2', // Peach
+      '#C9184A', // Crimson rose
+      '#FF6F91', // Soft magenta
+      '#F9C74F', // Honey
+    ],
+  },
+  {
+    name: 'Arctic',
+    background:      '#2E4A66',
+    gradient:        ['#7AB0D4', '#3E6B90', '#1B2F48'],
+    boardBackground: '#203A54',
+    boardFrame:      '#3A5A7C',
+    cellEmpty:       '#2A466A',
+    text:            '#FFFFFF',
+    scoreText:       '#FFFFFF',
+    accent:          '#E0F7FF',
+    comboColor:      '#9BE8FF',
+    jellyColors: [
+      '#E0F7FF', // Ice white
+      '#9BE8FF', // Pale cyan
+      '#4FC3F7', // Sky
+      '#B3E5FC', // Frost
+      '#81D4FA', // Glacier
+      '#C5E1A5', // Pale mint
+      '#FFFFFF', // Pure snow
+    ],
+    ambient: { kind: 'snow', color: 'rgba(255,255,255,0.7)' },
   },
 ];
 

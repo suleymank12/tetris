@@ -2,7 +2,24 @@ import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import type { AudioPlayer } from 'expo-audio';
 import { File, Paths } from 'expo-file-system';
 
-// ─── Base64 encoder ───
+// ─── SFX assets ───
+// Bundled MP3s — no runtime generation, no disk cache, no warm-up cost.
+// Replacing the previous procedural synth cut ~220 lines of oscillator/ADSR
+// code and produces far more musical / less "digital" feedback.
+const SFX_SOURCES: Record<string, number> = {
+  place:    require('../../assets/sounds/place.mp3'),
+  clear:    require('../../assets/sounds/clear.mp3'),
+  combo:    require('../../assets/sounds/combo.mp3'),
+  gameOver: require('../../assets/sounds/gameOver.mp3'),
+};
+
+// ─── Ambient music (still procedural — replace with an MP3 asset later
+//     if you want a fully curated soundscape) ───
+const SAMPLE_RATE = 44100;
+const CACHE_VERSION = 3;
+const TAU = 2 * Math.PI;
+const sine = (t: number, f: number) => Math.sin(TAU * f * t);
+
 function uint8ArrayToBase64(bytes: Uint8Array): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   let result = '';
@@ -18,13 +35,6 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   }
   return result;
 }
-
-// ─── WAV writer ───
-const SAMPLE_RATE = 44100;
-
-// Bump this any time a sound generator algorithm changes — otherwise users
-// keep hearing the old WAV from their on-disk cache.
-const CACHE_VERSION = 3;
 
 function createWav(samples: Float64Array): Uint8Array {
   const numSamples = samples.length;
@@ -54,201 +64,6 @@ function createWav(samples: Float64Array): Uint8Array {
   return new Uint8Array(buffer);
 }
 
-// ─── Oscillators ───
-const TAU = 2 * Math.PI;
-const sine = (t: number, f: number) => Math.sin(TAU * f * t);
-const triangle = (t: number, f: number) => {
-  const p = (t * f) % 1;
-  return 4 * Math.abs(p - 0.5) - 1;
-};
-
-// Pseudo-random noise (deterministic — reproducible WAVs)
-let noiseSeed = 1;
-function noise(): number {
-  noiseSeed = (noiseSeed * 16807) % 2147483647;
-  return (noiseSeed / 2147483647) * 2 - 1;
-}
-function resetNoise() { noiseSeed = 1; }
-
-// One-pole low-pass filter (for noise shaping)
-function lowpass(samples: Float64Array, cutoff: number) {
-  const dt = 1 / SAMPLE_RATE;
-  const rc = 1 / (TAU * cutoff);
-  const alpha = dt / (rc + dt);
-  let prev = 0;
-  for (let i = 0; i < samples.length; i++) {
-    prev = prev + alpha * (samples[i] - prev);
-    samples[i] = prev;
-  }
-}
-
-// Simple reverb — layered delayed+attenuated copies. Adds space/air.
-function addReverb(samples: Float64Array, delays: number[], gains: number[]) {
-  const out = new Float64Array(samples);
-  for (let d = 0; d < delays.length; d++) {
-    const delaySamples = Math.floor(delays[d] * SAMPLE_RATE);
-    const gain = gains[d];
-    for (let i = delaySamples; i < samples.length; i++) {
-      out[i] += samples[i - delaySamples] * gain;
-    }
-  }
-  for (let i = 0; i < samples.length; i++) samples[i] = out[i];
-}
-
-// ─── ADSR ───
-function adsr(i: number, total: number, aMs: number, dMs: number, sustain: number, rMs: number): number {
-  const aS = (aMs / 1000) * SAMPLE_RATE;
-  const dS = (dMs / 1000) * SAMPLE_RATE;
-  const rS = (rMs / 1000) * SAMPLE_RATE;
-  const rStart = total - rS;
-  if (i < aS) return i / aS;
-  if (i < aS + dS) return 1 - (1 - sustain) * ((i - aS) / dS);
-  if (i >= rStart) return sustain * Math.max(0, 1 - (i - rStart) / rS);
-  return sustain;
-}
-
-// ─── Place: soft pleasant "pop" — gentle, never harsh ───
-function generatePlaceSound(): Uint8Array {
-  const duration = 0.12;
-  const total = Math.floor(SAMPLE_RATE * duration);
-  const samples = new Float64Array(total);
-
-  for (let i = 0; i < total; i++) {
-    const t = i / SAMPLE_RATE;
-    // Warm fundamental with soft octave — no noise, no high click
-    const s = sine(t, 280) * 0.55 + sine(t, 560) * 0.12;
-    // Gentle attack (8ms) + soft exponential decay — no sharp edges
-    const env = Math.min(1, t / 0.008) * Math.exp(-t * 22);
-    samples[i] = s * env * 0.22; // kept quiet — subtle feedback, not intrusive
-  }
-  return createWav(samples);
-}
-
-// ─── Clear: crystalline bell/chime with long tail ───
-function generateClearSound(): Uint8Array {
-  const duration = 0.9;
-  const total = Math.floor(SAMPLE_RATE * duration);
-  const samples = new Float64Array(total);
-
-  // Bell-like inharmonic partials (tubular bell ratios)
-  const f = 523; // C5
-  const partials = [
-    { ratio: 1.0,  amp: 0.38, decay: 3.0 },
-    { ratio: 2.0,  amp: 0.22, decay: 4.5 },
-    { ratio: 2.76, amp: 0.15, decay: 5.5 },  // inharmonic — gives metallic shimmer
-    { ratio: 4.0,  amp: 0.08, decay: 7.0 },
-    { ratio: 5.4,  amp: 0.05, decay: 9.0 },
-  ];
-
-  for (let i = 0; i < total; i++) {
-    const t = i / SAMPLE_RATE;
-    let s = 0;
-    for (const p of partials) {
-      s += sine(t, f * p.ratio) * p.amp * Math.exp(-t * p.decay);
-    }
-    // Very soft attack (avoids click)
-    const atk = Math.min(1, t / 0.006);
-    // Sub-octave warmth
-    s += sine(t, f * 0.5) * Math.exp(-t * 2.5) * 0.15;
-    samples[i] = s * atk * 0.38;
-  }
-
-  // Spacious reverb for chime tail
-  addReverb(samples, [0.035, 0.07, 0.13, 0.21], [0.35, 0.22, 0.14, 0.08]);
-  return createWav(samples);
-}
-
-// ─── Combo: rising sparkly arpeggio with glitter ───
-function generateComboSound(): Uint8Array {
-  const duration = 0.9;
-  const total = Math.floor(SAMPLE_RATE * duration);
-  const samples = new Float64Array(total);
-  resetNoise();
-
-  // Pentatonic ascending: C5, E5, G5, C6, E6
-  const notes = [523, 659, 784, 1047, 1319];
-  const noteGap = 0.06;
-
-  for (let i = 0; i < total; i++) {
-    const t = i / SAMPLE_RATE;
-    let s = 0;
-
-    for (let n = 0; n < notes.length; n++) {
-      const start = n * noteGap;
-      if (t < start) continue;
-      const nt = t - start;
-      const atk = Math.min(1, nt / 0.003);
-      const env = Math.exp(-nt * 4.0) * atk;
-
-      // Bell-like harmonics per note
-      s += sine(nt, notes[n]) * env * 0.22;
-      s += sine(nt, notes[n] * 2.0) * Math.exp(-nt * 8) * atk * 0.08;
-      s += sine(nt, notes[n] * 2.76) * Math.exp(-nt * 12) * atk * 0.04;
-    }
-
-    // Sparkle: high-freq shimmer (filtered noise, slowly fades)
-    const sparkleEnv = Math.exp(-t * 1.8) * Math.min(1, t / 0.02);
-    s += noise() * 0.04 * sparkleEnv;
-
-    samples[i] = s * 0.55;
-  }
-
-  // Shape the sparkle (filter it to sound like air/hiss, not static)
-  const noiseOnly = new Float64Array(total);
-  for (let i = 0; i < total; i++) {
-    noiseOnly[i] = samples[i];
-  }
-  // Actually the noise is already mixed in. Add reverb.
-  addReverb(samples, [0.04, 0.09, 0.18, 0.3], [0.32, 0.22, 0.14, 0.08]);
-  return createWav(samples);
-}
-
-// ─── Game Over: melancholy minor descent with low rumble ───
-function generateGameOverSound(): Uint8Array {
-  const duration = 1.4;
-  const total = Math.floor(SAMPLE_RATE * duration);
-  const samples = new Float64Array(total);
-
-  // A minor descent: A4 → F4 → D4 → A3 (minor third intervals)
-  const notes = [440, 349, 294, 220];
-  const noteLen = 0.28;
-
-  for (let i = 0; i < total; i++) {
-    const t = i / SAMPLE_RATE;
-    let s = 0;
-
-    for (let n = 0; n < notes.length; n++) {
-      const start = n * noteLen;
-      if (t < start) continue;
-      const nt = t - start;
-      const atk = Math.min(1, nt / 0.015);
-      const env = Math.exp(-nt * 2.2) * atk;
-
-      // Warm organ-like tone
-      s += sine(nt, notes[n]) * env * 0.28;
-      s += sine(nt, notes[n] * 0.5) * env * 0.12;    // sub
-      s += triangle(nt, notes[n] * 2.0) * Math.exp(-nt * 5) * atk * 0.06;
-    }
-
-    // Slow low rumble underneath
-    const rumble = sine(t, 55) * Math.min(1, t / 0.2) * Math.exp(-t * 1.0) * 0.1;
-    samples[i] = (s + rumble) * 0.45;
-  }
-
-  // Deep reverb (cathedral-like)
-  addReverb(samples, [0.06, 0.13, 0.24, 0.4, 0.6], [0.4, 0.3, 0.2, 0.12, 0.06]);
-  return createWav(samples);
-}
-
-// ─── SFX generators map (lazy — NOT called at module load) ───
-const SFX_GENERATORS: Record<string, () => Uint8Array> = {
-  place:    generatePlaceSound,
-  clear:    generateClearSound,
-  combo:    generateComboSound,
-  gameOver: generateGameOverSound,
-};
-
-// ─── Ambient music: lighter 10s loop, 4 voices ───
 function generateAmbientLoop(): Uint8Array {
   const duration = 10;
   const total = Math.floor(SAMPLE_RATE * duration);
@@ -315,19 +130,15 @@ class SoundManagerClass {
         shouldPlayInBackground: false,
       });
 
-      // Phase 1: SFX — use cached WAV if it exists, otherwise generate
-      for (const [name, generator] of Object.entries(SFX_GENERATORS)) {
-        const file = new File(Paths.cache, `sound_v${CACHE_VERSION}_${name}.wav`);
-        if (!file.exists) {
-          const wavData = generator();
-          file.write(uint8ArrayToBase64(wavData), { encoding: 'base64' } as any);
-        }
-        this.players[name] = createAudioPlayer(file.uri);
+      // SFX — bundled assets, ready instantly. createAudioPlayer accepts
+      // the module number returned by require() directly.
+      for (const [name, source] of Object.entries(SFX_SOURCES)) {
+        this.players[name] = createAudioPlayer(source);
       }
 
       this.initialized = true;
 
-      // Phase 2: ambient music — deferred, runs after UI is interactive
+      // Ambient music — deferred so UI is interactive first.
       setTimeout(() => this.initMusic(), 400);
     } catch (e) {
       console.warn('SoundManager init failed:', e);
@@ -345,7 +156,6 @@ class SoundManagerClass {
       this.musicPlayer = createAudioPlayer(musicFile.uri);
       this.musicPlayer.loop = true;
       this.musicPlayer.volume = 0.32;
-      // If music was requested before it was ready, start it now
       if (this._musicEnabled && this._musicWanted) {
         this.musicPlayer.play();
       }

@@ -3,12 +3,14 @@ import * as NavigationBar from 'expo-navigation-bar';
 import React, { useRef, useState, useCallback, useMemo, useEffect } from 'react';
 import {
   StyleSheet, Text, View, TouchableOpacity, Platform, Animated,
-  Modal, Switch, AppState,
+  Modal, Switch, AppState, Vibration,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { useFonts } from 'expo-font';
 import { Board, BoardRef, GhostPosition } from './src/components/Board';
 import { DraggableBlock } from './src/components/DraggableBlock';
+import { ThemeAmbient } from './src/components/ThemeAmbient';
 import { useGameState } from './src/hooks/useGameState';
 import { THEME, BOARD_SIZE, CELL_SIZE, BOARD_PADDING, DRAG_Y_OFFSET, useThemeTick, nextPalette } from './src/constants/theme';
 import { InstanceShape } from './src/constants/shapes';
@@ -21,12 +23,14 @@ import { useT, setLang, getLang, Lang } from './src/i18n';
 
 const SOUND_PREF_KEY = '@block_puzzle_sound';
 const MUSIC_PREF_KEY = '@block_puzzle_music';
+const VIBRATION_PREF_KEY = '@block_puzzle_vibration';
 const LANG_PREF_KEY = '@block_puzzle_lang';
 
-interface DragState {
+// Drag identity (shape being dragged). Position is tracked separately on an
+// Animated.ValueXY so finger movement updates the floating block via native
+// transform — no React re-render per move, no JS-thread cost.
+interface DragMeta {
   shape: InstanceShape;
-  currentPageX: number;
-  currentPageY: number;
   touchOffsetX: number;
   touchOffsetY: number;
 }
@@ -95,12 +99,14 @@ const SettingsModal: React.FC<{
   visible: boolean;
   soundEnabled: boolean;
   musicEnabled: boolean;
+  vibrationEnabled: boolean;
   language: Lang;
   onToggleSound: (val: boolean) => void;
   onToggleMusic: (val: boolean) => void;
+  onToggleVibration: (val: boolean) => void;
   onChangeLanguage: (lang: Lang) => void;
   onClose: () => void;
-}> = ({ visible, soundEnabled, musicEnabled, language, onToggleSound, onToggleMusic, onChangeLanguage, onClose }) => {
+}> = ({ visible, soundEnabled, musicEnabled, vibrationEnabled, language, onToggleSound, onToggleMusic, onToggleVibration, onChangeLanguage, onClose }) => {
   const t = useT();
   return (
   <Modal visible={visible} transparent animationType="fade">
@@ -144,6 +150,23 @@ const SettingsModal: React.FC<{
 
         <View style={styles.settingRow}>
           <View style={styles.settingLabelWrap}>
+            <MaterialCommunityIcons
+              name={vibrationEnabled ? 'vibrate' : 'vibrate-off'}
+              size={22}
+              color="#fff"
+            />
+            <Text style={styles.settingLabel}>{t('vibration')}</Text>
+          </View>
+          <Switch
+            value={vibrationEnabled}
+            onValueChange={onToggleVibration}
+            trackColor={{ false: 'rgba(255,255,255,0.15)', true: 'rgba(255,215,0,0.4)' }}
+            thumbColor={vibrationEnabled ? THEME.accent : '#888'}
+          />
+        </View>
+
+        <View style={styles.settingRow}>
+          <View style={styles.settingLabelWrap}>
             <MaterialCommunityIcons name="translate" size={22} color="#fff" />
             <Text style={styles.settingLabel}>{t('language')}</Text>
           </View>
@@ -179,38 +202,55 @@ export default function App() {
   const t = useT();
   useThemeTick(); // rerender on palette swap
 
+  // Preload icon fonts before rendering UI. In dev/Expo Go these load at
+  // runtime automatically, but standalone APKs (EAS build) need an explicit
+  // loadAsync or the icons render as empty boxes.
+  const [fontsLoaded] = useFonts(MaterialCommunityIcons.font);
+
   const [screen, setScreen] = useState<'home' | 'game' | 'gameover'>('home');
   const [settingsVisible, setSettingsVisible] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [musicEnabled, setMusicEnabled] = useState(true);
+  const [vibrationEnabled, setVibrationEnabled] = useState(true);
+  const vibrationEnabledRef = useRef(true);
+  vibrationEnabledRef.current = vibrationEnabled;
   const [language, setLanguage] = useState<Lang>('en');
   const [isPaused, setIsPaused] = useState(false);
 
   // ── Theme transition animation state ──
   const themeFlash = useRef(new Animated.Value(0)).current;      // fullscreen white fade
   const themeRing  = useRef(new Animated.Value(0)).current;      // expanding bright ring
+  const boardPulse = useRef(new Animated.Value(1)).current;      // grid "reveal" breath
 
   const triggerThemeTransition = useCallback(() => {
     themeFlash.setValue(0);
     themeRing.setValue(0);
+    boardPulse.setValue(1);
 
-    // Ring blooms → flash peaks (palette swaps under the cover) → fade out.
+    // Ring blooms → flash peaks (palette swaps under the cover) → fade out,
+    // then the board gently "breathes" to draw the eye to the new colors.
     Animated.parallel([
-      Animated.timing(themeRing, { toValue: 1, duration: 750, useNativeDriver: true }),
+      Animated.timing(themeRing, { toValue: 1, duration: 950, useNativeDriver: true }),
       Animated.sequence([
-        Animated.timing(themeFlash, { toValue: 1, duration: 200, useNativeDriver: true }),
-        Animated.timing(themeFlash, { toValue: 0, duration: 550, useNativeDriver: true }),
+        Animated.timing(themeFlash, { toValue: 1, duration: 230, useNativeDriver: true }),
+        Animated.timing(themeFlash, { toValue: 0, duration: 620, useNativeDriver: true }),
+      ]),
+      // Board pulse starts at palette-swap time, zooms in briefly, settles back.
+      Animated.sequence([
+        Animated.delay(260),
+        Animated.spring(boardPulse, { toValue: 1.06, friction: 4, tension: 180, useNativeDriver: true }),
+        Animated.spring(boardPulse, { toValue: 1,    friction: 5, tension: 160, useNativeDriver: true }),
       ]),
     ]).start();
 
     // Swap palette at peak of flash (when screen is ~white)
-    setTimeout(() => { nextPalette(); }, 210);
+    setTimeout(() => { nextPalette(); }, 240);
 
     soundManager.play('combo');
-  }, [themeFlash, themeRing]);
+  }, [themeFlash, themeRing, boardPulse]);
 
   const {
-    grid, score, bestScore, blocks, isGameOver, justCleared,
+    grid, score, bestScore, blocks, isGameOver, justCleared, justPlaced,
     combo, scorePopups,
     checkPlacementValid, placeBlock, restart, revive,
   } = useGameState({ onThemeMilestone: triggerThemeTransition });
@@ -306,7 +346,9 @@ export default function App() {
     const delay = reviveExpired ? 300 : 1200;
     const timer = setTimeout(() => {
       soundManager.stopMusic();
-      setDragState(null);
+      setDragMeta(null);
+      setHoveredCell({ x: -1, y: -1 });
+      hoveredCellRef.current = { x: -1, y: -1 };
       setScreen('gameover');
     }, delay);
     return () => clearTimeout(timer);
@@ -314,7 +356,21 @@ export default function App() {
 
   const boardRef = useRef<BoardRef>(null);
   const boardLayoutRef = useRef({ x: 0, y: 0, width: 0, height: 0 });
-  const [dragState, setDragState] = useState<DragState | null>(null);
+
+  // Drag state split for performance:
+  //   - dragMeta: identity + offsets, only changes on grab/release (state)
+  //   - dragPos:  Animated.ValueXY for the floating block's transform — finger
+  //               movement updates this directly, no React re-render
+  //   - hoveredCell: the grid cell under the block; only updates when the
+  //                  finger crosses a cell boundary, so the ghost useMemo
+  //                  doesn't churn on every sub-pixel move
+  const [dragMeta, setDragMeta] = useState<DragMeta | null>(null);
+  const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const dragMetaRef = useRef<DragMeta | null>(null);
+  dragMetaRef.current = dragMeta;
+  const [hoveredCell, setHoveredCell] = useState<{ x: number; y: number }>({ x: -1, y: -1 });
+  const hoveredCellRef = useRef(hoveredCell);
+  hoveredCellRef.current = hoveredCell;
 
   // Init sound + load preference
   useEffect(() => {
@@ -343,6 +399,14 @@ export default function App() {
         const enabled = val === 'true';
         setMusicEnabled(enabled);
         soundManager.musicEnabled = enabled;
+      }
+    });
+
+    AsyncStorage.getItem(VIBRATION_PREF_KEY).then((val) => {
+      if (val !== null) {
+        const enabled = val === 'true';
+        setVibrationEnabled(enabled);
+        vibrationEnabledRef.current = enabled;
       }
     });
 
@@ -395,6 +459,14 @@ export default function App() {
     AsyncStorage.setItem(MUSIC_PREF_KEY, val.toString());
   }, []);
 
+  const toggleVibration = useCallback((val: boolean) => {
+    setVibrationEnabled(val);
+    vibrationEnabledRef.current = val;
+    AsyncStorage.setItem(VIBRATION_PREF_KEY, val.toString());
+    // Tiny confirmation buzz when turning ON, so the user feels it immediately.
+    if (val) Vibration.vibrate(10);
+  }, []);
+
   const changeLanguage = useCallback((lang: Lang) => {
     setLanguage(lang);
     setLang(lang);
@@ -414,70 +486,98 @@ export default function App() {
     []
   );
 
-  // Stable-reference ghost: return the SAME object when cell coordinates
-  // haven't changed, so Board.memo can skip re-render during drag moves
-  // within a single grid cell (60+ moves per cell at 60fps).
-  const ghostCacheRef = useRef<{ key: string; value: GhostPosition | null }>({ key: '', value: null });
+  // Ghost recomputes ONLY when hovered cell / shape / grid changes. Sub-cell
+  // finger wiggles don't update hoveredCell state, so this useMemo (and the
+  // Board it feeds) stay quiet between cell crossings.
+  const shapeInstanceId = dragMeta?.shape.instanceId;
   const ghost: GhostPosition | null = useMemo(() => {
-    if (!dragState) {
-      if (ghostCacheRef.current.value !== null) {
-        ghostCacheRef.current = { key: '', value: null };
-      }
-      return null;
-    }
-    const { cellX, cellY } = screenToGrid(
-      dragState.currentPageX, dragState.currentPageY,
-      dragState.touchOffsetX, dragState.touchOffsetY
-    );
-    const valid = checkPlacementValid(dragState.shape, cellX, cellY, grid);
-    const key = valid ? `${dragState.shape.instanceId}-${cellX},${cellY}` : 'invalid';
-    if (key === ghostCacheRef.current.key) {
-      return ghostCacheRef.current.value;
-    }
-    const next: GhostPosition | null = valid
-      ? {
-          startX: cellX, startY: cellY,
-          matrix: dragState.shape.matrix,
-          color: THEME.jellyColors[dragState.shape.colorIndex],
-        }
-      : null;
-    ghostCacheRef.current = { key, value: next };
-    return next;
-  }, [dragState, grid, screenToGrid, checkPlacementValid]);
+    if (!dragMeta) return null;
+    const { shape } = dragMeta;
+    const { x: cellX, y: cellY } = hoveredCell;
+    const valid = checkPlacementValid(shape, cellX, cellY, grid);
+    if (!valid) return null;
+
+    return {
+      startX: cellX,
+      startY: cellY,
+      matrix: shape.matrix,
+      color: THEME.jellyColors[shape.colorIndex],
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shapeInstanceId, hoveredCell.x, hoveredCell.y, grid, checkPlacementValid]);
 
   const handleDragStart = useCallback(
     (shape: InstanceShape, pageX: number, pageY: number, _lx: number, _ly: number) => {
-      // Use cached layout — no await, no delay
       const offsetX = (shape.matrix[0].length * CELL_SIZE) / 2;
       const offsetY = (shape.matrix.length * CELL_SIZE) / 2;
-      setDragState({ shape, currentPageX: pageX, currentPageY: pageY, touchOffsetX: offsetX, touchOffsetY: offsetY });
+      const meta: DragMeta = { shape, touchOffsetX: offsetX, touchOffsetY: offsetY };
+
+      // Seed the floating block at the touch point so it doesn't flash from (0,0).
+      dragPos.setValue({
+        x: pageX - offsetX,
+        y: pageY - DRAG_Y_OFFSET - offsetY,
+      });
+
+      // Seed hovered cell from the initial touch — ghost shows immediately
+      // if the touch already aligns with a valid placement.
+      const cell = screenToGrid(pageX, pageY, offsetX, offsetY);
+      hoveredCellRef.current = { x: cell.cellX, y: cell.cellY };
+      setHoveredCell({ x: cell.cellX, y: cell.cellY });
+
+      // Sync the ref synchronously so the very first onDragMove (which can
+      // arrive before React commits the setDragMeta) sees a valid meta.
+      dragMetaRef.current = meta;
+      setDragMeta(meta);
+
       // Refresh layout in background for next frame
       boardRef.current?.measureBoard().then((layout) => {
         if (layout) boardLayoutRef.current = layout;
       });
     },
-    []
+    [dragPos, screenToGrid]
   );
 
   const handleDragMove = useCallback((pageX: number, pageY: number) => {
-    setDragState((prev) => prev ? { ...prev, currentPageX: pageX, currentPageY: pageY } : null);
-  }, []);
+    const meta = dragMetaRef.current;
+    if (!meta) return;
+
+    // Push the floating block — no setState, no re-render. Animated.ValueXY
+    // setValue writes directly across the bridge to the native view.
+    dragPos.setValue({
+      x: pageX - meta.touchOffsetX,
+      y: pageY - DRAG_Y_OFFSET - meta.touchOffsetY,
+    });
+
+    // Only React-update when we cross into a different cell. Within a single
+    // cell the ghost / clear-warning shouldn't change, so we save the render.
+    const cell = screenToGrid(pageX, pageY, meta.touchOffsetX, meta.touchOffsetY);
+    if (
+      cell.cellX !== hoveredCellRef.current.x ||
+      cell.cellY !== hoveredCellRef.current.y
+    ) {
+      hoveredCellRef.current = { x: cell.cellX, y: cell.cellY };
+      setHoveredCell({ x: cell.cellX, y: cell.cellY });
+    }
+  }, [dragPos, screenToGrid]);
 
   const handleDragEnd = useCallback(
     (pageX: number, pageY: number) => {
-      setDragState((current) => {
-        if (current) {
-          const { cellX, cellY } = screenToGrid(pageX, pageY, current.touchOffsetX, current.touchOffsetY);
-          placeBlock(current.shape, cellX, cellY);
-        }
-        return null;
-      });
+      const meta = dragMetaRef.current;
+      if (meta) {
+        const { cellX, cellY } = screenToGrid(pageX, pageY, meta.touchOffsetX, meta.touchOffsetY);
+        placeBlock(meta.shape, cellX, cellY);
+      }
+      setDragMeta(null);
+      setHoveredCell({ x: -1, y: -1 });
+      hoveredCellRef.current = { x: -1, y: -1 };
     },
     [screenToGrid, placeBlock]
   );
 
   const handleDragCancel = useCallback(() => {
-    setDragState(null);
+    setDragMeta(null);
+    setHoveredCell({ x: -1, y: -1 });
+    hoveredCellRef.current = { x: -1, y: -1 };
   }, []);
 
   const handlePlay = useCallback(() => {
@@ -524,7 +624,9 @@ export default function App() {
   }, [restart, stopReviveTimers]);
 
   const openSettings = useCallback(() => {
-    setDragState(null); // cancel any in-progress drag so the floating block doesn't linger behind the modal
+    setDragMeta(null); // cancel any in-progress drag so the floating block doesn't linger behind the modal
+    setHoveredCell({ x: -1, y: -1 });
+    hoveredCellRef.current = { x: -1, y: -1 };
     requestAnimationFrame(() => setSettingsVisible(true));
   }, []);
 
@@ -547,8 +649,13 @@ export default function App() {
     soundManager.stopMusic();
   }, []);
 
-  const floatingLeft = dragState ? dragState.currentPageX - dragState.touchOffsetX : 0;
-  const floatingTop = dragState ? dragState.currentPageY - DRAG_Y_OFFSET - dragState.touchOffsetY : 0;
+  // Drag-end handler in App.tsx already clears dragMeta; gameOver / pause /
+  // screen exits explicitly null it elsewhere as needed.
+
+  // Block all rendering until icon fonts have loaded — without this, a
+  // production APK flashes the home screen with icon glyphs missing for
+  // ~100-300ms on first launch. Cheap guard: the splash stays visible.
+  if (!fontsLoaded) return null;
 
   // ──────── Home Screen ────────
   if (screen === 'home') {
@@ -564,9 +671,11 @@ export default function App() {
           visible={settingsVisible}
           soundEnabled={soundEnabled}
           musicEnabled={musicEnabled}
+          vibrationEnabled={vibrationEnabled}
           language={language}
           onToggleSound={toggleSound}
           onToggleMusic={toggleMusic}
+          onToggleVibration={toggleVibration}
           onChangeLanguage={changeLanguage}
           onClose={() => setSettingsVisible(false)}
         />
@@ -596,10 +705,13 @@ export default function App() {
     <LinearGradient colors={THEME.gradient} style={styles.root}>
       <StatusBar style="light" translucent />
 
+      {/* ── Ambient particles (theme-dependent, only on moody palettes) ── */}
+      <ThemeAmbient />
+
       {/* ── Top bar (pause + settings) ── */}
       <View style={styles.topBar}>
         <TouchableOpacity
-          onPress={() => { setDragState(null); setIsPaused(true); }}
+          onPress={() => { setDragMeta(null); setHoveredCell({ x: -1, y: -1 }); hoveredCellRef.current = { x: -1, y: -1 }; setIsPaused(true); }}
           style={styles.iconButton}
           activeOpacity={0.7}
         >
@@ -639,11 +751,17 @@ export default function App() {
       </View>
 
       {/* ── Board ── */}
-      <View style={[styles.boardContainer, { backgroundColor: THEME.boardBackground }]}>
+      <Animated.View
+        style={[
+          styles.boardContainer,
+          { backgroundColor: THEME.boardBackground, transform: [{ scale: boardPulse }] },
+        ]}
+      >
         <Board
           ref={boardRef}
           grid={grid}
           justCleared={justCleared}
+          justPlaced={justPlaced}
           ghost={ghost}
           combo={combo}
           scorePopups={scorePopups}
@@ -704,7 +822,7 @@ export default function App() {
             )}
           </View>
         )}
-      </View>
+      </Animated.View>
 
       {/* ── Spacer: pushes tray down, board stays centered ── */}
       <View style={{ flex: 1 }} />
@@ -716,7 +834,7 @@ export default function App() {
       >
         {[0, 1, 2].map((index) => {
           const block = blocks[index] ?? null;
-          const isDragging = block ? dragState?.shape.instanceId === block.instanceId : false;
+          const isDragging = block ? dragMeta?.shape.instanceId === block.instanceId : false;
           return (
             <View key={`slot-${index}`} style={styles.blockSlot}>
               {block && (
@@ -734,11 +852,21 @@ export default function App() {
         })}
       </View>
 
-      {/* ── Floating portal ── */}
-      {dragState && (
-        <View style={[styles.floatingBlock, { left: floatingLeft, top: floatingTop }]} pointerEvents="none">
-          <DraggableBlock.RenderShape shape={dragState.shape} />
-        </View>
+      {/* ── Floating portal — Animated.View driven by dragPos so finger
+          movement updates via native transform without re-rendering App. ── */}
+      {dragMeta && (
+        <Animated.View
+          style={[
+            styles.floatingBlock,
+            { transform: [
+              { translateX: dragPos.x },
+              { translateY: dragPos.y },
+            ] },
+          ]}
+          pointerEvents="none"
+        >
+          <DraggableBlock.RenderShape shape={dragMeta.shape} />
+        </Animated.View>
       )}
 
       {/* Settings Modal */}
@@ -746,9 +874,11 @@ export default function App() {
         visible={settingsVisible}
         soundEnabled={soundEnabled}
         musicEnabled={musicEnabled}
+        vibrationEnabled={vibrationEnabled}
         language={language}
         onToggleSound={toggleSound}
         onToggleMusic={toggleMusic}
+        onToggleVibration={toggleVibration}
         onChangeLanguage={changeLanguage}
         onClose={() => setSettingsVisible(false)}
       />
@@ -813,7 +943,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     paddingHorizontal: 16,
-    paddingTop: 50,
+    paddingTop: 38,
     paddingBottom: 4,
   },
   iconButton: {
@@ -856,7 +986,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingVertical: 16,
     borderRadius: 20,
-    marginTop: 14,
+    marginTop: 8,
     marginBottom: 12,
     shadowColor: '#000',
     shadowOpacity: 0.35,
@@ -1018,7 +1148,7 @@ const styles = StyleSheet.create({
     width: '100%',
     paddingHorizontal: 10,
     paddingTop: 14,
-    paddingBottom: 70,
+    paddingBottom: 110,
   },
   blockSlot: {
     alignItems: 'center',

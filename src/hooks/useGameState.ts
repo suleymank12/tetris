@@ -31,24 +31,31 @@ export interface UseGameStateOptions {
 // Storage key is versioned — bumping it invalidates legacy high scores
 // when the scoring formula changes, so players don't stare at a
 // permanently-unreachable best from a prior balance.
-const HIGH_SCORE_KEY = '@block_puzzle_high_score_v2';
+const HIGH_SCORE_KEY = '@block_puzzle_high_score_v3';
 
 // Per-line escalating bonus (1st, 2nd, 3rd, 4th+). Multiplied by combo.
-const LINE_BONUSES = [10, 25, 45, 70];
+const LINE_BONUSES = [30, 80, 150, 250];
 
 // After this many consecutive non-clearing placements the hook asks the
 // shape generator for a pity boost on the next refill.
-const PITY_THRESHOLD = 5;
+const PITY_THRESHOLD = 3;
 
 // Grid fill threshold (filled cells out of 64) at which pity fires
 // immediately — the player is on the edge of losing, any hand-holding
 // we can offer is cheaper than the game ending on a bad draw.
-const CRITICAL_FILLED_CELLS = 48; // 75% of the 8×8 grid
+const CRITICAL_FILLED_CELLS = 42; // ~66% of the 8×8 grid
 
-// Cumulative line clears per theme rotation. Pairs with the (rare) perfect
-// clear trigger so the theme-change feature is actually reachable in a
-// typical run rather than a once-in-50-games easter egg.
-const LINES_PER_THEME = 20;
+// Score interval per theme rotation. Pairs with the (rare) perfect-clear
+// trigger so the theme-change feature is actually reachable in a typical
+// run. At the current scoring pace ~1500 lands roughly every 4–6 minutes
+// of casual play; tune this to taste.
+const SCORE_PER_THEME = 1500;
+
+// Warm-up window: before the player has cleared this many lines, the shape
+// generator biases toward line-building pieces (3x3 excluded entirely).
+// Purpose is onboarding momentum — the first few clears should feel quick
+// so the player hooks in. Auto-ends the moment they cross the threshold.
+const WARMUP_CLEARS = 5;
 
 export const useGameState = (options: UseGameStateOptions = {}) => {
   const onThemeMilestoneRef = useRef(options.onThemeMilestone);
@@ -58,11 +65,30 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
   );
   const [score, setScore] = useState(0);
   const [bestScore, setBestScore] = useState(0);
-  const [blocks, setBlocks] = useState<(InstanceShape | null)[]>(getRandomShapes(3));
+  const [blocks, setBlocks] = useState<(InstanceShape | null)[]>(
+    getRandomShapes(3, undefined, { warmup: true })
+  );
   const [isGameOver, setIsGameOver] = useState(false);
 
   // Cells that were JUST cleared — Board will show an animated overlay for these
   const [justCleared, setJustCleared] = useState<ClearedCell[]>([]);
+
+  // Cells that were JUST placed (without triggering a clear) — Board pops them
+  // with a brief spring for tactile "this landed" feedback. Skipped on clears
+  // because the clear burst already carries all the impact.
+  const [justPlaced, setJustPlaced] = useState<ClearedCell[]>([]);
+
+  // Timeout handles for the visual overlay clearers. Rapid play fires these
+  // faster than 230–260 ms, so each new placement/clear must cancel the
+  // pending "wipe" from the previous event — otherwise the new bounce gets
+  // erased prematurely and React burns re-renders on stale no-ops.
+  const justPlacedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const justClearedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Micro-debounce for placeBlock. A real finger can't fire two drag-drops
+  // within 30 ms, but touch events can sometimes double-fire on glitchy
+  // devices. This guard keeps the hot path from running twice per frame.
+  const lastPlaceTimeRef = useRef(0);
 
   // Combo tracking — consecutive moves that clear lines
   const [combo, setCombo] = useState(0);
@@ -73,9 +99,9 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
   // nudge toward line-clearing pieces. Resets on any clear.
   const movesSinceClearRef = useRef(0);
 
-  // Cumulative line clears this run. Crosses a multiple of LINES_PER_THEME
-  // → theme rotates. Reset only on restart (not on revive — momentum
-  // should survive a second chance).
+  // Cumulative line clears this run — used by the warm-up bias in the shape
+  // generator. Theme rotation is now score-driven (see SCORE_PER_THEME); this
+  // counter no longer feeds milestones. Reset only on restart.
   const totalLinesClearedRef = useRef(0);
 
   // Animated score popups
@@ -86,6 +112,12 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
 
   const bestScoreRef = useRef(bestScore);
   bestScoreRef.current = bestScore;
+
+  // Mirrors `score` synchronously so placeBlock can compute the score before
+  // and after this turn's gain in one pass — needed for the score-crossing
+  // milestone check (theme rotation).
+  const scoreRef = useRef(score);
+  scoreRef.current = score;
 
   // Tracks whether the stored high score has been read yet.
   // Without this, if the user scores points BEFORE AsyncStorage resolves,
@@ -131,7 +163,14 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
       y: cy,
       tier,
     };
-    setScorePopups((prev) => [...prev, popup]);
+    // Cap the active popup stack at MAX_POPUPS. Rapid combos otherwise
+    // queue 10+ animated views on top of each other, each with its own
+    // Animated.Values + mount cost. Oldest is dropped silently.
+    const MAX_POPUPS = 5;
+    setScorePopups((prev) => {
+      const next = prev.concat(popup);
+      return next.length > MAX_POPUPS ? next.slice(next.length - MAX_POPUPS) : next;
+    });
     setTimeout(() => {
       setScorePopups((prev) => prev.filter((p) => p.id !== popup.id));
     }, ttl);
@@ -156,15 +195,22 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
 
   const placeBlock = useCallback(
     (shape: InstanceShape, startX: number, startY: number): boolean => {
+      // Micro-debounce: reject repeat calls within 30 ms. Protects against
+      // touch-event double-fires without being noticeable to real users.
+      const now = Date.now();
+      if (now - lastPlaceTimeRef.current < 30) return false;
+      lastPlaceTimeRef.current = now;
+
       const currentGrid = gridRef.current;
       if (!checkPlacementValid(shape, startX, startY, currentGrid)) return false;
 
-      // 1) Place the block into a new grid copy
+      // 1) Place the block into a new grid copy. Store the color INDEX so
+      // the board retints cleanly on theme swaps (render resolves via THEME).
       const newGrid = currentGrid.map((row) => [...row]);
       for (let y = 0; y < shape.matrix.length; y++) {
         for (let x = 0; x < shape.matrix[y].length; x++) {
           if (shape.matrix[y][x]) {
-            newGrid[startY + y][startX + x] = THEME.jellyColors[shape.colorIndex];
+            newGrid[startY + y][startX + x] = shape.colorIndex;
           }
         }
       }
@@ -183,12 +229,14 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         if (full) colsToClear.push(x);
       }
 
-      // 3) Score — 1 point per placed cell, with escalating line bonuses × combo
+      // 3) Score — 2 points per placed cell, with escalating line bonuses × combo
       const placed = shape.matrix.flat().filter((v) => v === 1).length;
       const lines = rowsToClear.length + colsToClear.length;
 
-      // 1:1 — 4-cell square gives 4 points, 5-cell line gives 5, etc.
-      const placeScore = placed;
+      // 2 points per cell — a 4-cell square gives 8, a 5-cell line gives 10.
+      // Beefier base feel keeps the score climbing visibly even between clears.
+      const placeScore = placed * 2;
+      const prevScore = scoreRef.current;
 
       if (lines > 0) {
         const newCombo = comboRef.current + 1;
@@ -196,9 +244,9 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         setCombo(newCombo);
         movesSinceClearRef.current = 0;
 
-        const multiplier = Math.min(newCombo, 5);
+        const multiplier = Math.min(newCombo, 8);
 
-        // Escalating: 1 line = 10, 2 = 35, 3 = 80, 4 = 150, 5+ adds 70 each.
+        // Escalating: 1 line = 30, 2 = 110, 3 = 260, 4 = 510, 5+ adds 250 each.
         // Multi-line clears in a single move get disproportionately rewarded.
         let lineBonus = 0;
         for (let i = 0; i < lines; i++) {
@@ -206,7 +254,9 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         }
         lineBonus *= multiplier;
 
-        setScore((s) => s + placeScore + lineBonus);
+        const newScore = prevScore + placeScore + lineBonus;
+        scoreRef.current = newScore;
+        setScore(newScore);
 
         if (newCombo > 1) {
           soundManager.play('combo');
@@ -215,7 +265,9 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         }
 
       } else {
-        setScore((s) => s + placeScore);
+        const newScore = prevScore + placeScore;
+        scoreRef.current = newScore;
+        setScore(newScore);
         comboRef.current = 0;
         setCombo(0);
         movesSinceClearRef.current += 1;
@@ -223,20 +275,31 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         soundManager.play('place');
       }
 
-      // 4) Collect cells to clear WITH their colors, then IMMEDIATELY clear the grid
+      // Score-crossing milestone — theme rotates each time the score crosses
+      // a multiple of SCORE_PER_THEME. Computed once here so both the clear
+      // and no-clear branches below can fire the rotation off the same value.
+      const scoreMilestone =
+        Math.floor(scoreRef.current / SCORE_PER_THEME) >
+        Math.floor(prevScore / SCORE_PER_THEME);
+
+      // 4) Collect cells to clear WITH their colors, then IMMEDIATELY clear the grid.
+      // ClearedCell.color is resolved NOW (string) — the clear animation is
+      // transient and should stay visually stable even if the theme rotates
+      // immediately after (e.g. milestone triggered by this same clear).
       if (lines > 0) {
         const cleared: ClearedCell[] = [];
         const seen = new Set<string>();
+        const resolveColor = (idx: number) => THEME.jellyColors[idx];
         rowsToClear.forEach((r) => {
           for (let c = 0; c < 8; c++) {
             const k = `${r},${c}`;
-            if (!seen.has(k)) { seen.add(k); cleared.push({ row: r, col: c, color: newGrid[r][c]! }); }
+            if (!seen.has(k)) { seen.add(k); cleared.push({ row: r, col: c, color: resolveColor(newGrid[r][c]!) }); }
           }
         });
         colsToClear.forEach((c) => {
           for (let r = 0; r < 8; r++) {
             const k = `${r},${c}`;
-            if (!seen.has(k)) { seen.add(k); cleared.push({ row: r, col: c, color: newGrid[r][c]! }); }
+            if (!seen.has(k)) { seen.add(k); cleared.push({ row: r, col: c, color: resolveColor(newGrid[r][c]!) }); }
           }
         });
 
@@ -244,9 +307,15 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         cleared.forEach(({ row, col }) => { newGrid[row][col] = null; });
         setGrid(newGrid);
 
-        // Visual overlay for animation (matches Board's 200ms anim)
+        // Visual overlay for animation (matches Board's 200ms anim).
+        // Cancel any pending wipe from a previous clear so rapid combos
+        // don't erase the new overlay before it finishes animating.
+        if (justClearedTimeoutRef.current) clearTimeout(justClearedTimeoutRef.current);
         setJustCleared(cleared);
-        setTimeout(() => setJustCleared([]), 230);
+        justClearedTimeoutRef.current = setTimeout(() => {
+          setJustCleared([]);
+          justClearedTimeoutRef.current = null;
+        }, 230);
 
         // Praise popup — positioned at centroid of cleared cells
         const newCombo = comboRef.current;
@@ -254,20 +323,17 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         const cx = cleared.reduce((s, c) => s + c.col, 0) / cleared.length;
         const cy = cleared.reduce((s, c) => s + c.row, 0) / cleared.length;
 
-        // Update cumulative line counter and check if we just crossed a
-        // theme-milestone boundary (multiple of LINES_PER_THEME).
-        const prevTotal = totalLinesClearedRef.current;
-        totalLinesClearedRef.current = prevTotal + lines;
-        const hitMilestone =
-          Math.floor(totalLinesClearedRef.current / LINES_PER_THEME) >
-          Math.floor(prevTotal / LINES_PER_THEME);
+        // Cumulative line counter still tracked for the warm-up bias; no
+        // longer feeds theme milestones (those are score-driven now).
+        totalLinesClearedRef.current += lines;
 
         // Perfect clear detection (board fully empty after this clear)
         const isPerfectClear = newGrid.flat().filter((c) => c !== null).length === 0;
 
         // Theme rotation fires on EITHER trigger. De-duped so overlapping
-        // events (perfect clear that also crosses a milestone) animate once.
-        if (isPerfectClear || hitMilestone) {
+        // events (perfect clear that also crosses a score milestone in the
+        // same move) animate once.
+        if (isPerfectClear || scoreMilestone) {
           onThemeMilestoneRef.current?.();
         }
 
@@ -282,22 +348,67 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         }
       } else {
         setGrid(newGrid);
+
+        // Score milestone can also be crossed by a non-clear placement
+        // (placeScore alone tipping over a SCORE_PER_THEME boundary).
+        if (scoreMilestone) {
+          onThemeMilestoneRef.current?.();
+        }
+
+        // Tactile feedback on no-clear placements: bounce the placed cells +
+        // show a tiny "+N" score indicator above them. On clears we skip
+        // both — the clear burst already carries all the impact.
+        const placedCells: ClearedCell[] = [];
+        let cx = 0;
+        let cy = 0;
+        const placedColor = THEME.jellyColors[shape.colorIndex];
+        for (let y = 0; y < shape.matrix.length; y++) {
+          for (let x = 0; x < shape.matrix[y].length; x++) {
+            if (shape.matrix[y][x]) {
+              const row = startY + y;
+              const col = startX + x;
+              placedCells.push({ row, col, color: placedColor });
+              cx += col;
+              cy += row;
+            }
+          }
+        }
+        cx /= placedCells.length;
+        cy /= placedCells.length;
+
+        // Cancel any pending wipe from a previous placement so rapid-tap
+        // players don't see the bounce disappear mid-animation.
+        if (justPlacedTimeoutRef.current) clearTimeout(justPlacedTimeoutRef.current);
+        setJustPlaced(placedCells);
+        justPlacedTimeoutRef.current = setTimeout(() => {
+          setJustPlaced([]);
+          justPlacedTimeoutRef.current = null;
+        }, 260);
+
+        pushPopup(`+${placeScore}`, cx, cy, 'place', 650);
       }
 
-      // 5) Remove used block from its slot; refill when all 3 are null
+      // 5) Remove used block from its slot; refill when all 3 are null.
+      //
+      // Refill is DEFERRED — running the shape generator synchronously during
+      // a clear would jam the animation (100-200ms of JS work right when the
+      // UI thread needs to render the burst). On clears we wait ~180ms so the
+      // peak of the clear/flash/shake is past before generation kicks in; on
+      // no-clear placements a zero-delay schedule still yields the frame back
+      // to React so the placement renders before the heavy work.
       setBlocks((prev) => {
         const newBlocks = prev.map((b) => (b && b.instanceId === shape.instanceId ? null : b));
         if (newBlocks.every((b) => b === null)) {
-          // Generate new blocks that are playable on the current grid.
-          // Pity fires on either of two triggers:
-          //   (1) reactive — player hasn't cleared for PITY_THRESHOLD moves
-          //   (2) pre-emptive — grid is past the critical fill mark and the
-          //       player is in serious danger of losing on the next draw.
           const filled = 64 - newGrid.flat().filter((c) => c === null).length;
           const pity =
             movesSinceClearRef.current >= PITY_THRESHOLD ||
             filled >= CRITICAL_FILLED_CELLS;
-          return getRandomShapes(3, newGrid, { pity });
+          const warmup = totalLinesClearedRef.current < WARMUP_CLEARS;
+          const delay = lines > 0 ? 180 : 0;
+          setTimeout(() => {
+            setBlocks(getRandomShapes(3, newGrid, { pity, warmup }) as (InstanceShape | null)[]);
+          }, delay);
+          return newBlocks; // tray briefly empty while we defer
         }
         return newBlocks;
       });
@@ -337,9 +448,15 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
     resetShapeMemory();
     setGrid(Array(8).fill(null).map(() => Array(8).fill(null)));
     setScore(0);
-    setBlocks(getRandomShapes(3) as (InstanceShape | null)[]);
+    scoreRef.current = 0;
+    setBlocks(getRandomShapes(3, undefined, { warmup: true }) as (InstanceShape | null)[]);
     setIsGameOver(false);
+    // Cancel any pending overlay wipes from the previous run so a fresh
+    // game doesn't inherit a ghost timeout that fires mid-first-move.
+    if (justClearedTimeoutRef.current) { clearTimeout(justClearedTimeoutRef.current); justClearedTimeoutRef.current = null; }
+    if (justPlacedTimeoutRef.current)  { clearTimeout(justPlacedTimeoutRef.current);  justPlacedTimeoutRef.current  = null; }
     setJustCleared([]);
+    setJustPlaced([]);
     setCombo(0);
     comboRef.current = 0;
     movesSinceClearRef.current = 0;
@@ -355,7 +472,7 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
     const newGrid = current.map((row, y) =>
       row.map((cell, x) => {
         if (y >= 5 && cell !== null) {
-          cleared.push({ row: y, col: x, color: cell });
+          cleared.push({ row: y, col: x, color: THEME.jellyColors[cell] });
           return null;
         }
         return cell;
@@ -364,12 +481,19 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
 
     setGrid(newGrid);
     if (cleared.length > 0) {
+      if (justClearedTimeoutRef.current) clearTimeout(justClearedTimeoutRef.current);
       setJustCleared(cleared);
-      setTimeout(() => setJustCleared([]), 230);
+      justClearedTimeoutRef.current = setTimeout(() => {
+        setJustCleared([]);
+        justClearedTimeoutRef.current = null;
+      }, 230);
     }
     // Revive resets momentum — fresh blocks, pity counter goes back to 0
     // so the player gets a clean slate rather than an instant boost.
-    setBlocks(getRandomShapes(3, newGrid) as (InstanceShape | null)[]);
+    // Warm-up still honors the cumulative clear count (revive doesn't reset
+    // it), so an early revive keeps the onboarding boost, a late one doesn't.
+    const warmup = totalLinesClearedRef.current < WARMUP_CLEARS;
+    setBlocks(getRandomShapes(3, newGrid, { warmup }) as (InstanceShape | null)[]);
     setIsGameOver(false);
     setCombo(0);
     comboRef.current = 0;
@@ -378,7 +502,7 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
   }, []);
 
   return {
-    grid, score, bestScore, blocks, isGameOver, justCleared,
+    grid, score, bestScore, blocks, isGameOver, justCleared, justPlaced,
     combo, scorePopups,
     checkPlacementValid, placeBlock, restart, revive,
   };

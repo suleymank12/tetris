@@ -1,8 +1,14 @@
 import type { Lang } from '../i18n';
 
-export type PraiseTier = 'clear' | 'combo' | 'bigCombo' | 'perfect';
+// 'place' is a silent tier — no words, just a tiny "+N" score indicator
+// shown above the placed block on clear-less placements.
+export type PraiseTier = 'clear' | 'combo' | 'bigCombo' | 'perfect' | 'place';
 
-const WORDS: Record<Lang, Record<PraiseTier, string[]>> = {
+// 'place' deliberately has no word list — the caller supplies a numeric
+// label like "+5" directly, no praise lookup needed.
+type PraiseWordTier = Exclude<PraiseTier, 'place'>;
+
+const WORDS: Record<Lang, Record<PraiseWordTier, string[]>> = {
   en: {
     clear:    ['Nice', 'Good', 'Clean', 'Sweet', 'Smooth', 'Solid', 'Neat', 'Pop', 'Cool'],
     combo:    ['Great', 'Awesome', 'Excellent', 'Brilliant', 'Superb', 'Fantastic', 'Boom', 'Wow', 'Amazing'],
@@ -18,7 +24,7 @@ const WORDS: Record<Lang, Record<PraiseTier, string[]>> = {
 };
 
 export function randomPraise(combo: number, lang: Lang): { text: string; tier: PraiseTier } {
-  const tier: PraiseTier =
+  const tier: PraiseWordTier =
     combo >= 4 ? 'bigCombo' :
     combo >= 2 ? 'combo' :
     'clear';

@@ -307,7 +307,7 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         cleared.forEach(({ row, col }) => { newGrid[row][col] = null; });
         setGrid(newGrid);
 
-        // Visual overlay for animation (matches Board's 200ms anim).
+        // Visual overlay for animation (matches Board's clear anim).
         // Cancel any pending wipe from a previous clear so rapid combos
         // don't erase the new overlay before it finishes animating.
         if (justClearedTimeoutRef.current) clearTimeout(justClearedTimeoutRef.current);
@@ -315,7 +315,7 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         justClearedTimeoutRef.current = setTimeout(() => {
           setJustCleared([]);
           justClearedTimeoutRef.current = null;
-        }, 230);
+        }, 180);
 
         // Praise popup — positioned at centroid of cleared cells
         const newCombo = comboRef.current;
@@ -383,7 +383,7 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
         justPlacedTimeoutRef.current = setTimeout(() => {
           setJustPlaced([]);
           justPlacedTimeoutRef.current = null;
-        }, 260);
+        }, 200);
 
         pushPopup(`+${placeScore}`, cx, cy, 'place', 650);
       }
@@ -392,7 +392,7 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
       //
       // Refill is DEFERRED — running the shape generator synchronously during
       // a clear would jam the animation (100-200ms of JS work right when the
-      // UI thread needs to render the burst). On clears we wait ~180ms so the
+      // UI thread needs to render the burst). On clears we wait ~120ms so the
       // peak of the clear/flash/shake is past before generation kicks in; on
       // no-clear placements a zero-delay schedule still yields the frame back
       // to React so the placement renders before the heavy work.
@@ -404,7 +404,7 @@ export const useGameState = (options: UseGameStateOptions = {}) => {
             movesSinceClearRef.current >= PITY_THRESHOLD ||
             filled >= CRITICAL_FILLED_CELLS;
           const warmup = totalLinesClearedRef.current < WARMUP_CLEARS;
-          const delay = lines > 0 ? 180 : 0;
+          const delay = lines > 0 ? 120 : 0;
           setTimeout(() => {
             setBlocks(getRandomShapes(3, newGrid, { pity, warmup }) as (InstanceShape | null)[]);
           }, delay);

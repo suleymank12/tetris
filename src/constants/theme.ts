@@ -17,7 +17,7 @@ export const TRAY_SCALE = 0.9;                        // Near-grid size for visu
 // Enough clearance so a thumb doesn't cover the block while dragging —
 // used by both the drag portal render and the screen→grid projection,
 // so they stay in sync automatically.
-export const DRAG_Y_OFFSET = CELL_SIZE * 2.5;
+export const DRAG_Y_OFFSET = CELL_SIZE * 1.9;
 
 export const SCREEN_HEIGHT = height;
 

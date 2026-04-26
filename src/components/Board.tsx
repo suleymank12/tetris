@@ -148,14 +148,14 @@ const BoardInner = forwardRef<BoardRef, BoardProps>(
         clearAnim.setValue(1);
         Animated.timing(clearAnim, {
           toValue: 0,
-          duration: 200,
+          duration: 160,
           useNativeDriver: true,
         }).start();
 
         flashAnim.setValue(0.35);
         Animated.timing(flashAnim, {
           toValue: 0,
-          duration: 140,
+          duration: 110,
           useNativeDriver: true,
         }).start();
 
@@ -163,14 +163,14 @@ const BoardInner = forwardRef<BoardRef, BoardProps>(
         // Base shake on single clear is subtle; combos punch harder.
         const intensity = Math.min(3 + combo * 2, 12);
         Animated.sequence([
-          Animated.timing(shakeAnim, { toValue: intensity,        duration: 18, useNativeDriver: true }),
-          Animated.timing(shakeAnim, { toValue: -intensity,       duration: 18, useNativeDriver: true }),
-          Animated.timing(shakeAnim, { toValue: intensity * 0.55, duration: 18, useNativeDriver: true }),
-          Animated.timing(shakeAnim, { toValue: -intensity * 0.3, duration: 18, useNativeDriver: true }),
-          Animated.timing(shakeAnim, { toValue: 0,                duration: 18, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: intensity,        duration: 14, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: -intensity,       duration: 14, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: intensity * 0.55, duration: 14, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: -intensity * 0.3, duration: 14, useNativeDriver: true }),
+          Animated.timing(shakeAnim, { toValue: 0,                duration: 14, useNativeDriver: true }),
         ]).start();
 
-        setTimeout(() => setParticles([]), 280);
+        setTimeout(() => setParticles([]), 220);
       }
     }, [justCleared, combo]);
 
@@ -184,7 +184,7 @@ const BoardInner = forwardRef<BoardRef, BoardProps>(
         placeAnim.setValue(0);
         Animated.timing(placeAnim, {
           toValue: 1,
-          duration: 200,
+          duration: 160,
           easing: Easing.out(Easing.cubic),
           useNativeDriver: true,
         }).start();
